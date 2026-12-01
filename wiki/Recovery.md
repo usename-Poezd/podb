@@ -1,36 +1,36 @@
-# Recovery — Восстановление после crash
+# Recovery — Crash recovery
 
-## Что это
+## Overview
 
-`RecoveryManager` (`src/recovery/recovery_manager.h`, `src/recovery/recovery_manager.cpp`) — оркестратор crash recovery. Управляет всеми фазами восстановления: валидация топологии, per-core recovery, восстановление координатора, repartitioning.
+`RecoveryManager` (`src/recovery/recovery_manager.h`, `src/recovery/recovery_manager.cpp`) orchestrates crash recovery. It manages all recovery phases: topology validation, per-core recovery, coordinator recovery, and repartitioning.
 
-## Зачем нужно
+## Motivation
 
-После crash система должна:
-- восстановить committed-данные из snapshot + WAL;
-- разрешить in-doubt транзакции (PREPARE без final decision);
-- обнаружить изменение числа ядер и перераспределить данные;
-- начать принимать запросы только после полного восстановления.
+After a crash, the system must:
+- restore committed data from snapshot + WAL;
+- resolve in-doubt transactions (PREPARE without a final decision);
+- detect a change in the number of cores and redistribute data;
+- start accepting requests only after recovery is complete.
 
-## Как работает
+## How it works
 
-### Фазы recovery
+### Recovery phases
 
 ```mermaid
 flowchart TD
-    START["Запуск db_engine"] --> META["Прочитать topology.meta"]
-    META --> CHECK{"num_cores<br/>совпадает?"}
-    CHECK -->|Да| NORMAL["Нормальное recovery"]
-    CHECK -->|Нет| FLAG{"--repartition-on-<br/>recovery?"}
-    FLAG -->|Нет| FAIL["ОТКАЗ: topology mismatch"]
-    FLAG -->|Да| REPART["Repartition recovery"]
+    START["Start db_engine"] --> META["Read topology.meta"]
+    META --> CHECK{"num_cores<br/>matches?"}
+    CHECK -->|Yes| NORMAL["Normal recovery"]
+    CHECK -->|No| FLAG{"--repartition-on-<br/>recovery?"}
+    FLAG -->|No| FAIL["FAILURE: topology mismatch"]
+    FLAG -->|Yes| REPART["Repartition recovery"]
 
-    subgraph "Нормальное recovery"
-        NORMAL --> RC["RecoverCore() × N ядер"]
+    subgraph "Normal recovery"
+        NORMAL --> RC["RecoverCore() × N cores"]
         RC --> RCOORD["RecoverCoordinator()"]
         RCOORD --> RESOLVE["ResolveInDoubt()"]
         RESOLVE --> TOPO["WriteTopologyMeta()"]
-        TOPO --> SERVE["Запуск gRPC"]
+        TOPO --> SERVE["Start gRPC"]
     end
 
     subgraph "Repartition recovery"
@@ -40,73 +40,73 @@ flowchart TD
         REHASH --> SNAP["Write fresh snapshots"]
         SNAP --> CLEAN["Delete old WAL/snap"]
         CLEAN --> TOPO2["WriteTopologyMeta()"]
-        TOPO2 --> SERVE2["Запуск gRPC"]
+        TOPO2 --> SERVE2["Start gRPC"]
     end
 ```
 
-### Фаза 1: RecoverCore (per-core)
+### Phase 1: RecoverCore (per-core)
 
-Выполняется параллельно для каждого ядра:
+Runs in parallel for each core:
 
-1. Проверить наличие `core_N.snap`;
-2. Если есть → `CheckpointReader::Load()` → восстановить committed-данные;
-3. Извлечь `wal_lsn` из заголовка snapshot;
-4. Проверить наличие `core_N.wal`;
-5. Если есть → `WalReader::ReadAll(min_lsn = wal_lsn)`;
-6. Replay только определённых типов записей:
+1. Check whether `core_N.snap` exists;
+2. If present → `CheckpointReader::Load()` → restore committed data;
+3. Extract `wal_lsn` from the snapshot header;
+4. Check whether `core_N.wal` exists;
+5. If present → `WalReader::ReadAll(min_lsn = wal_lsn)`;
+6. Replay only specific record types:
 
-| Тип WAL-записи | Действие при replay |
+| WAL record type | Replay action |
 |----------------|-------------------|
 | `INTENT` | `storage.WriteIntent(key, value, tx_id)` |
 | `COMMIT_FINALIZE` | `storage.CommitTransaction(tx_id, commit_ts)` |
 | `ABORT_FINALIZE` | `storage.AbortTransaction(tx_id)` |
-| `TX_BEGIN` | Пропускается (обрабатывается координатором) |
-| `PREPARE` | Пропускается |
-| `COMMIT_DECISION` | Пропускается (обрабатывается координатором) |
-| `ABORT_DECISION` | Пропускается |
-| `CHECKPOINT` | Пропускается |
+| `TX_BEGIN` | Skipped (handled by the coordinator) |
+| `PREPARE` | Skipped |
+| `COMMIT_DECISION` | Skipped (handled by the coordinator) |
+| `ABORT_DECISION` | Skipped |
+| `CHECKPOINT` | Skipped |
 
-### Фаза 2: RecoverCoordinator (Core 0)
+### Phase 2: RecoverCoordinator (Core 0)
 
-Восстанавливает таблицу транзакций из Core 0 WAL:
-
-```
-Для каждой записи в core_0.wal:
-  TX_BEGIN         → создать TxRecord(state=ACTIVE, snapshot_ts)
-  COMMIT_DECISION  → обновить state=COMMITTED, commit_ts
-  ABORT_DECISION   → обновить state=ABORTED
-```
-
-**Post-processing**: любая ACTIVE транзакция (без COMMIT/ABORT_DECISION) → помечается как ABORTED. Это консервативная политика: если финальное решение не записано в WAL, транзакция не может быть committed.
-
-### Фаза 3: ResolveInDoubt
-
-Отправляет finalize-операции на все ядра:
+Restores the transaction table from the Core 0 WAL:
 
 ```
-Для каждой транзакции в tx_table:
-  COMMITTED → TX_FINALIZE_COMMIT_REQUEST на все ядра
-  ABORTED   → TX_FINALIZE_ABORT_REQUEST на все ядра
+For each record in core_0.wal:
+  TX_BEGIN         → create TxRecord(state=ACTIVE, snapshot_ts)
+  COMMIT_DECISION  → update state=COMMITTED, commit_ts
+  ABORT_DECISION   → update state=ABORTED
 ```
 
-### Crash-сценарии
+**Post-processing**: any ACTIVE transaction (without COMMIT/ABORT_DECISION) → marked as ABORTED. This is a conservative policy: if the final decision is not recorded in WAL, the transaction cannot be committed.
+
+### Phase 3: ResolveInDoubt
+
+Sends finalize operations to all cores:
+
+```
+For each transaction in tx_table:
+  COMMITTED → TX_FINALIZE_COMMIT_REQUEST to all cores
+  ABORTED   → TX_FINALIZE_ABORT_REQUEST to all cores
+```
+
+### Crash scenarios
 
 ```mermaid
 flowchart LR
-    subgraph "Сценарий A: Crash при Execute"
+    subgraph "Scenario A: Crash during Execute"
         A1["WAL: TX_BEGIN"] --> A2["WAL: INTENT (Core 1)"]
         A2 --> A3["❌ Crash"]
         A3 --> A4["Recovery: ACTIVE → ABORTED"]
-        A4 --> A5["FINALIZE_ABORT → удалить intent"]
+        A4 --> A5["FINALIZE_ABORT → remove intent"]
     end
 
-    subgraph "Сценарий B: Crash при Finalize"
+    subgraph "Scenario B: Crash during Finalize"
         B1["WAL: COMMIT_DECISION"] --> B2["❌ Crash"]
         B2 --> B3["Recovery: tx = COMMITTED"]
         B3 --> B4["FINALIZE_COMMIT → promote intents"]
     end
 
-    subgraph "Сценарий C: Повреждённый WAL"
+    subgraph "Scenario C: Corrupted WAL"
         C1["WAL: ...records..."] --> C2["Partial record"]
         C2 --> C3["WalReader: corrupted_tail_"]
         C3 --> C4["WalWriter: truncate → resume"]
@@ -115,7 +115,7 @@ flowchart LR
 
 ### Repartition
 
-Когда `num_cores` изменилось (с `--repartition-on-recovery`):
+When `num_cores` has changed (with `--repartition-on-recovery`):
 
 ```mermaid
 flowchart TD
@@ -129,27 +129,27 @@ flowchart TD
     DEL --> TOPO["Write new topology.meta"]
 ```
 
-**Пример перемещения ключей:**
+**Example of key relocation:**
 
 ```
 old_num_cores = 4, new_num_cores = 6
 
-key "user:1"  → hash%4=1 (old Core 1)  → hash%6=5 (new Core 5)  ← переехал
-key "order:9" → hash%4=3 (old Core 3)  → hash%6=3 (new Core 3)  ← остался
+key "user:1"  → hash%4=1 (old Core 1)  → hash%6=5 (new Core 5)  ← moved
+key "order:9" → hash%4=3 (old Core 3)  → hash%6=3 (new Core 3)  ← stayed
 ```
 
-**Инварианты repartition:**
-1. Нет live-трафика до завершения;
-2. In-flight транзакции разрешаются под старой топологией;
-3. Переносится только committed state (не intent'ы);
-4. Создаётся fresh durability baseline (новые snapshot/WAL);
-5. `layout_epoch` инкрементируется.
+**Repartition invariants:**
+1. No live traffic until completion;
+2. In-flight transactions are resolved under the old topology;
+3. Only committed state is transferred (not intents);
+4. A fresh durability baseline is created (new snapshot/WAL);
+5. `layout_epoch` is incremented.
 
-### Файлы на диске
+### Files on disk
 
-| Файл | Формат | Описание |
+| File | Format | Description |
 |------|--------|----------|
-| `core_N.wal` | WAL-записи | Per-core write-ahead log |
+| `core_N.wal` | WAL records | Per-core write-ahead log |
 | `core_N.snap` | Snapshot | Per-core committed state |
 | `topology.meta` | 24 bytes | `num_cores` + `layout_epoch` + CRC32c |
 
@@ -163,7 +163,7 @@ key "order:9" → hash%4=3 (old Core 3)  → hash%6=3 (new Core 3)  ← оста
 [20-23] crc32c         uint32 (masked)
 ```
 
-## Публичный API
+## Public API
 
 ```cpp
 class RecoveryManager {
@@ -193,20 +193,20 @@ struct RecoveredCoordinatorState {
 };
 ```
 
-## Связи с другими модулями
+## Relationships with other modules
 
-| Модуль | Взаимодействие |
+| Module | Interaction |
 |--------|---------------|
-| `main.cpp` | Вызывает `ValidateTopology`, `RecoverCore`, `Repartition` при старте |
-| [WAL](WAL) | `WalReader::ReadAll()` для replay |
+| `main.cpp` | Calls `ValidateTopology`, `RecoverCore`, `Repartition` at startup |
+| [WAL](WAL) | `WalReader::ReadAll()` for replay |
 | [Checkpoint](Checkpoint) | `CheckpointReader::Load()` / `CheckpointWriter::Write()` |
 | [Storage-StorageEngine](Storage-StorageEngine) | `WriteIntent()`, `CommitTransaction()`, `AbortTransaction()`, `RestoreCommitted()` |
 | [Transaction-TxCoordinator](Transaction-TxCoordinator) | `LoadRecoveredState()`, `ResolveInDoubt()` |
 
-## См. также
+## See also
 
-- [WAL](WAL) — формат WAL-записей, используемых при replay
-- [Checkpoint](Checkpoint) — формат snapshot-файлов
-- [Transaction-TxCoordinator](Transaction-TxCoordinator) — восстановление координатора
-- [Build-Deploy](Build-Deploy) — флаг `--repartition-on-recovery`
-- [Design-MVCC-Transactions](Design-MVCC-Transactions) — дизайн recovery при смене числа ядер
+- [WAL](WAL) — format of WAL records used during replay
+- [Checkpoint](Checkpoint) — snapshot file format
+- [Transaction-TxCoordinator](Transaction-TxCoordinator) — coordinator recovery
+- [Build-Deploy](Build-Deploy) — the `--repartition-on-recovery` flag
+- [Design-MVCC-Transactions](Design-MVCC-Transactions) — recovery design when changing the number of cores

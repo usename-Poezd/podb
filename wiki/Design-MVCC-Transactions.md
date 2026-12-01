@@ -1,8 +1,8 @@
-# Design-MVCC-Transactions — Дизайн транзакционной модели
+# Design-MVCC-Transactions — Transaction model design
 
-> Этот документ фиксирует архитектурные решения и обоснования для MVCC, 2PC, OCC и ACID-модели `podb`.
+> This document records the architectural decisions and rationale for MVCC, 2PC, OCC, and the ACID model in `podb`.
 
-## Целевая формула
+## Target formula
 
 ```
 MVCC for snapshot reads
@@ -13,47 +13,47 @@ MVCC for snapshot reads
 + snapshot + replay for recovery
 ```
 
-## Словарь терминов
+## Glossary
 
-| Термин | Определение |
+| Term | Definition |
 |--------|------------|
-| **Atomicity** | Либо применяются все операции транзакции, либо ни одна |
-| **Consistency** | После COMMIT база в валидном логическом состоянии |
-| **Isolation** | Параллельные транзакции не портят друг другу наблюдаемую картину |
-| **Durability** | После успешного COMMIT данные переживают crash |
-| **Coordinator** | Компонент управления lifecycle distributed transaction (Core 0) |
-| **Participant** | Owner-core конкретных ключей, хранит интенты, участвует в PREPARE/COMMIT/ABORT |
-| **MVCC** | Multi-Version Concurrency Control — для одного ключа хранится несколько committed-версий, чтение выбирает видимую по `snapshot_ts` |
-| **Intent** | Uncommitted версия значения, созданная транзакцией; видна только своей транзакции |
-| **OCC** | Optimistic Concurrency Control — валидация конфликтов при PREPARE, не при каждом READ |
-| **2PC** | Two-Phase Commit: PREPARE (все проверяют) → COMMIT/ABORT (coordinator решает) |
+| **Atomicity** | Either all operations of a transaction are applied, or none are |
+| **Consistency** | After COMMIT, the database is in a valid logical state |
+| **Isolation** | Concurrent transactions do not disrupt each other's observed view |
+| **Durability** | After a successful COMMIT, data survives a crash |
+| **Coordinator** | Component managing the distributed transaction lifecycle (Core 0) |
+| **Participant** | Owner core for specific keys; stores intents and participates in PREPARE/COMMIT/ABORT |
+| **MVCC** | Multi-Version Concurrency Control — multiple committed versions are stored for one key; reads select the visible version by `snapshot_ts` |
+| **Intent** | An uncommitted value version created by a transaction; visible only to its own transaction |
+| **OCC** | Optimistic Concurrency Control — conflict validation at PREPARE, not at every READ |
+| **2PC** | Two-Phase Commit: PREPARE (everyone validates) → COMMIT/ABORT (the coordinator decides) |
 
-## Почему именно эта комбинация
+## Why this combination
 
-- **MVCC** решает snapshot reads и repeatable reads — читатели не блокируют писателей;
-- **Intents** позволяют клиенту видеть own writes до COMMIT (read-your-own-writes);
-- **OCC** позволяет не превращать каждый READ в жёсткий lock-step — оптимистичное выполнение, проверка только при COMMIT;
-- **2PC** нужен для atomicity across cores — multi-key транзакция затрагивает несколько owner-core;
-- **WAL** даёт durability;
-- **Snapshot + replay** делает recovery быстрым и практичным.
+- **MVCC** provides snapshot reads and repeatable reads — readers do not block writers;
+- **Intents** let the client see its own writes before COMMIT (read-your-own-writes);
+- **OCC** avoids turning every READ into strict lock-step — optimistic execution, validation only at COMMIT;
+- **2PC** is needed for atomicity across cores — a multi-key transaction involves multiple owner cores;
+- **WAL** provides durability;
+- **Snapshot + replay** makes recovery fast and practical.
 
-### Различие OCC и 2PC
+### The difference between OCC and 2PC
 
-Они решают разные задачи:
+They solve different problems:
 
 ```
-OCC: "можно ли этой транзакции закоммититься сейчас?"
-     → локальная валидация на каждом participant
+OCC: "can this transaction commit now?"
+     → local validation on each participant
 
-2PC: "как добиться, чтобы все участники приняли одно решение?"
-     → протокол координации между cores
+2PC: "how do we make all participants reach the same decision?"
+     → coordination protocol between cores
 ```
 
-OCC не заменяет 2PC, а 2PC не заменяет validation. Они дополняют друг друга.
+OCC does not replace 2PC, and 2PC does not replace validation. They complement each other.
 
-## Storage-модель: intents vs write-set overlay
+## Storage model: intents vs write-set overlay
 
-Сделан осознанный выбор: **хранение staged writes прямо в shard-local MVCC storage как intents** (а не отдельный write-set overlay в TxContext).
+A deliberate choice was made: **store staged writes directly in shard-local MVCC storage as intents** (rather than a separate write-set overlay in TxContext).
 
 ```
 key A:
@@ -62,52 +62,52 @@ key A:
   [tx_id=42,      value=15, status=INTENT]
 ```
 
-**Почему:**
-- participant-core видит полный локальный state по ключу;
-- проще локальная conflict detection на owner-core;
-- легче моделировать recovery и in-doubt transaction;
-- близко к Percolator/TiKV-подобной модели.
+**Why:**
+- the participant core sees the full local state for the key;
+- simpler local conflict detection on the owner core;
+- easier to model recovery and in-doubt transactions;
+- close to a Percolator/TiKV-style model.
 
-**Компромиссы:**
-- сложнее visibility rules;
-- нужен explicit transaction status table (tx_intents_, tx_read_set_);
-- cleanup aborted/stale intents — отдельная задача (reaper + GC).
+**Trade-offs:**
+- more complex visibility rules;
+- an explicit transaction status table is needed (tx_intents_, tx_read_set_);
+- cleaning up aborted/stale intents is a separate task (reaper + GC).
 
-## Правила видимости
+## Visibility rules
 
 ### Read-your-own-writes
 
 ```
 READ(key, tx):
-  1. если есть own intent(tx, key) → вернуть его
-  2. иначе найти latest committed version ≤ snapshot_ts
+  1. if own intent(tx, key) exists → return it
+  2. otherwise find the latest committed version ≤ snapshot_ts
 ```
 
-### Видимость чужих intents
+### Visibility of other transactions' intents
 
-Чужие intents **не видны** обычному чтению:
+Other transactions' intents are **not visible** to ordinary reads:
 
 ```
 A:
   committed v90 = 10
   intent tx42   = 15
 
-read(A, tx42) → 15      (свой intent)
-read(A, tx50) → 10      (чужой intent не виден)
+read(A, tx42) → 15      (own intent)
+read(A, tx50) → 10      (another transaction's intent is not visible)
 ```
 
-Это базовый инвариант всей модели.
+This is a fundamental invariant of the entire model.
 
-## Уровни изоляции
+## Isolation levels
 
 ### Read Uncommitted
-**Не поддерживается.** Если в storage лежат чужие intents, Read Uncommitted ломает чистую модель видимости. Для transactional KV engine это плохая сделка.
+**Not supported.** If storage contains other transactions' intents, Read Uncommitted breaks the clean visibility model. This is a poor trade-off for a transactional KV engine.
 
 ### Read Committed
-Каждый statement читает latest committed version **на момент начала statement**, плюс собственные intents. Повторное чтение может вернуть новое значение, если кто-то закоммитил между вызовами.
+Each statement reads the latest committed version **as of the start of the statement**, plus its own intents. A repeated read may return a new value if someone committed between calls.
 
-### Snapshot Isolation (реализовано)
-На BEGIN выдаётся один `snapshot_ts`, и **вся транзакция** читает только committed-версии `≤ snapshot_ts`, плюс собственные intents. Повторное чтение всегда возвращает одно и то же.
+### Snapshot Isolation (implemented)
+One `snapshot_ts` is assigned at BEGIN, and the **entire transaction** reads only committed versions `≤ snapshot_ts`, plus its own intents. Repeated reads always return the same result.
 
 ```
 BEGIN tx42 snapshot=100
@@ -119,22 +119,22 @@ tx42 reads A → 10
 tx42 reads A again → still 10
 ```
 
-Это естественный основной режим для выбранной архитектуры.
+This is the natural primary mode for the chosen architecture.
 
-### Serializable (будущее)
-Serializable не появляется автоматически из MVCC. Дополнительно нужно ловить `rw`-конфликты:
-- read set tracking (уже реализовано: `tx_read_set_`);
-- validation на PREPARE (ready для расширения);
-- в будущем: predicate/range tracking или SSI-подобная логика.
+### Serializable (future)
+MVCC does not automatically provide Serializable isolation. Additional `rw` conflict detection is needed:
+- read set tracking (already implemented: `tx_read_set_`);
+- validation at PREPARE (ready for extension);
+- in the future: predicate/range tracking or SSI-style logic.
 
 ```
 MVCC + intents + OCC + 2PC → Snapshot Isolation
-+ rw validation / extra conflict logic → путь к Serializable
++ rw validation / extra conflict logic → path to Serializable
 ```
 
-## Почему координатор на Core 0
+## Why the coordinator is on Core 0
 
-Каждый key имеет ровно одного owner-core — это хорошо для single-key операций. Но multi-key транзакция затрагивает несколько cores:
+Each key has exactly one owner core — this works well for single-key operations. But a multi-key transaction involves several cores:
 
 ```
 key A → Core 1
@@ -142,21 +142,21 @@ key B → Core 3
 key C → Core 2
 ```
 
-Кто гарантирует, что все три изменения commit'нутся как одно целое? Нужен coordinator. Core 0 — естественный кандидат: он уже единственная ingress-точка и принимает все внешние RPC.
+Who guarantees that all three changes commit as a whole? A coordinator is needed. Core 0 is the natural candidate: it is already the sole ingress point and accepts all external RPCs.
 
-**Обязанности coordinator:**
-- создаёт `tx_id` и `snapshot_ts`;
-- отслеживает список participants;
-- собирает YES/NO на PREPARE;
-- принимает final decision COMMIT/ABORT;
-- хранит transaction table;
-- выполняет recovery и reaping.
+**Coordinator responsibilities:**
+- creates `tx_id` and `snapshot_ts`;
+- tracks the participant list;
+- collects YES/NO votes at PREPARE;
+- makes the final COMMIT/ABORT decision;
+- stores the transaction table;
+- performs recovery and reaping.
 
-## Разрешение конфликтов
+## Conflict resolution
 
-### Главный принцип
+### Main principle
 
-Конфликт по конкретному key **всегда решает owner-core** этого key. Coordinator только собирает решения участников:
+A conflict for a specific key is **always resolved by that key's owner core**. The coordinator only collects participant decisions:
 
 ```
 per-key conflict detection = local on owner-core
@@ -165,50 +165,50 @@ global tx outcome          = coordinator on Core 0
 
 ### Write-Write conflict: no-wait policy
 
-Если на key уже есть active intent другой транзакции — немедленный конфликт:
+If the key already has an active intent from another transaction, a conflict occurs immediately:
 
 ```
 Tx42 writes A → intent created
 Tx50 writes A → sees foreign intent → immediate WRITE_CONFLICT
 ```
 
-**Плюсы no-wait:**
-- очень просто;
-- нет deadlock queueing;
-- хорошо подходит проекту.
+**Advantages of no-wait:**
+- very simple;
+- no deadlock queueing;
+- a good fit for the project.
 
-**Минус:** выше шанс abort under contention.
+**Disadvantage:** a higher chance of abort under contention.
 
-### Priority + retry-backoff: смягчение (не устранение) голодания
+### Priority + retry-backoff: mitigating (not eliminating) starvation
 
-No-wait разрешает write-write конфликт исключительно по факту прибытия: кто раньше поставил intent, тот и выиграл. Возраст/важность транзакции при этом не учитывается вообще — в отличие, например, от push-механизма CockroachDB, где более старая транзакция может вытеснить (abort) более молодую, владеющую нужным intent-ом. Из-за этого длинная транзакция, которая упорно ретраит один и тот же write против потока коротких писателей на hot key, теоретически может проигрывать бесконечно (livelock): у неё нет ни приоритета, ни права вытеснить чужой intent.
+No-wait resolves write-write conflicts strictly by arrival: whoever installed the intent first wins. The transaction's age/importance is not considered at all — unlike, for example, CockroachDB's push mechanism, where an older transaction can displace (abort) a younger one holding the required intent. As a result, a long transaction persistently retrying the same write against a stream of short writers on a hot key can theoretically lose forever (livelock): it has neither priority nor the right to displace another transaction's intent.
 
-Реализован дешёвый первый шаг к анти-голоданию — **explicit priority + adaptive retry-backoff**, без изменения самого правила разрешения конфликта (`WriteIntent` остаётся no-wait):
+A low-cost first step against starvation has been implemented — **explicit priority + adaptive retry-backoff**, without changing the conflict resolution rule itself (`WriteIntent` remains no-wait):
 
-- `BeginTransaction` принимает опциональный `priority` (uint32, `0` = не задан → сервер назначает `kTxPriorityNormal = 500`; см. `src/core/backoff.h`). Приоритет привязан к `tx_id` на весь жизненный цикл транзакции и не сбрасывается при повторных `Execute` — сбрасывается только при новом `Begin()`.
-- Каждый write-write конфликт (`TX_EXECUTE_SET_REQUEST` → `WRITE_CONFLICT`) считается в `StorageEngine::conflict_streaks_` (per-tx счётчик подряд идущих конфликтов, `NoteWriteIntentOutcome`) и по нему считается `retry_after_ms` — экспоненциальный backoff с jitter, **обратно пропорциональный priority** (`ComputeBackoffMs`): высокоприоритетная (например, долгая аналитическая) транзакция получает меньший backoff и в среднем чаще успевает захватить intent раньше потока low/normal-priority короткоживущих писателей.
-- `retry_after_ms` возвращается клиенту в `ExecuteResponse` — это подсказка, не принуждение; сам сервер ничего не блокирует и не откладывает.
+- `BeginTransaction` accepts an optional `priority` (uint32, `0` = unspecified → the server assigns `kTxPriorityNormal = 500`; see `src/core/backoff.h`). Priority is bound to `tx_id` for the entire transaction lifecycle and is not reset by repeated `Execute` calls — only by a new `Begin()`.
+- Each write-write conflict (`TX_EXECUTE_SET_REQUEST` → `WRITE_CONFLICT`) is counted in `StorageEngine::conflict_streaks_` (a per-tx counter of consecutive conflicts, `NoteWriteIntentOutcome`) and used to calculate `retry_after_ms` — exponential backoff with jitter, **inversely proportional to priority** (`ComputeBackoffMs`): a high-priority transaction (for example, a long analytical one) receives a shorter backoff and, on average, more often manages to acquire the intent before a stream of low/normal-priority short-lived writers.
+- `retry_after_ms` is returned to the client in `ExecuteResponse` — it is a hint, not enforcement; the server itself does not block or delay anything.
 
-**Явно не гарантирует отсутствие голодания.** Это статистическое смягчение (desync повторов через jitter + сдвиг шансов через priority), а не hard guarantee, как дал бы полноценный wound-wait/push (сравнение приоритетов + принудительный abort текущего владельца intent-а через coordinator). Такой push-механизм пока не реализован: он требует нового канала participant-core → coordinator ("абортни tx=Y, тебя вытеснил более приоритетный tx=X"), которого сейчас нет — есть только `coordinator → participant` (`PREPARE`/`FINALIZE`). Если анти-голодание должно быть гарантированным, а не вероятностным — это следующий шаг.
+**Explicitly does not guarantee freedom from starvation.** This is statistical mitigation (desynchronizing retries through jitter + shifting the odds through priority), not a hard guarantee such as full wound-wait/push would provide (comparing priorities + forcibly aborting the current intent owner through the coordinator). Such a push mechanism is not yet implemented: it requires a new participant-core → coordinator channel ("abort tx=Y, you were displaced by higher-priority tx=X"), which does not currently exist — there is only `coordinator → participant` (`PREPARE`/`FINALIZE`). If starvation prevention must be guaranteed rather than probabilistic, this is the next step.
 
 ### Read-Write conflict
 
-Под Snapshot Isolation: чтение идёт по snapshot и игнорирует чужие intents, поэтому достаточно `ww`-conflict detection.
+Under Snapshot Isolation: reads use the snapshot and ignore other transactions' intents, so `ww` conflict detection is sufficient.
 
-Под Serializable: дополнительно нужно ловить `rw`-конфликты через read set validation на PREPARE.
+Under Serializable: `rw` conflicts must additionally be detected through read set validation at PREPARE.
 
-## Что валидируется при OCC (PREPARE)
+## What OCC validates (PREPARE)
 
-На PREPARE каждый participant проверяет:
-1. Не конфликтуют ли write intents с другими транзакциями;
-2. Все ли локальные intents транзакции на месте (не были вытеснены);
-3. Можно ли durably записать PREPARE.
+At PREPARE, each participant checks:
+1. Whether write intents conflict with other transactions;
+2. Whether all local transaction intents are in place (have not been displaced);
+3. Whether PREPARE can be written durably.
 
-При YES — запись PREPARE в WAL + `fdatasync()` до отправки голоса.
+For YES — write PREPARE to WAL + `fdatasync()` before sending the vote.
 
-## Клиентский API: почему не batch
+## Client API: why not batch
 
-Если клиенту нужны промежуточные результаты (read → compute → write), интерфейс должен быть stateful. `ExecuteBatchAtomic` не позволяет видеть результаты промежуточных операций. Поэтому выбран transaction handle:
+If the client needs intermediate results (read → compute → write), the interface must be stateful. `ExecuteBatchAtomic` does not expose intermediate operation results. A transaction handle was therefore chosen:
 
 ```python
 tx = db.begin_transaction(isolation="SNAPSHOT")
@@ -219,7 +219,7 @@ db.set(tx.id, "account:B", b + 10)
 db.commit(tx.id)
 ```
 
-Клиент должен быть готов к retry при optimistic conflict:
+The client must be prepared to retry on an optimistic conflict:
 
 ```python
 while True:
@@ -233,15 +233,15 @@ while True:
         continue
 ```
 
-## Stale-транзакции: типы и обработка
+## Stale transactions: types and handling
 
-| Тип | Описание | Правило |
+| Type | Description | Rule |
 |-----|----------|---------|
-| ACTIVE expired | Клиент начал tx, но исчез | `lease_timeout` (30с) → coordinator aborts |
-| PREPARED stuck | Participant сказал YES, но final decision не дошло | Нельзя просто удалить — resolve through coordinator |
-| IN-DOUBT | После crash есть intent/PREPARE, но outcome неясен | Resolve по coordinator decision из WAL |
+| ACTIVE expired | The client started a tx but disappeared | `lease_timeout` (30s) → coordinator aborts |
+| PREPARED stuck | The participant voted YES, but the final decision did not arrive | Cannot simply delete — resolve through coordinator |
+| IN-DOUBT | An intent/PREPARE exists after a crash, but the outcome is unclear | Resolve using the coordinator decision from WAL |
 
-**Ключевое правило для intents:**
+**Key rule for intents:**
 
 ```
 cleanup only when tx outcome is known:
@@ -251,17 +251,17 @@ cleanup only when tx outcome is known:
   PREPARED → resolve via coordinator / WAL
 ```
 
-Participant **не должен** удалять intent просто по возрасту — только когда outcome известен.
+A participant **must not** delete an intent solely based on age — only when the outcome is known.
 
-## Дизайн WAL: почему per-core
+## WAL design: why per-core
 
-Per-core WAL (`core_0.wal`, `core_1.wal`, ...) лучше всего подходит thread-per-core модели:
-- один writer на shard — нет contention;
-- нет shared mutable log state;
-- recovery раскладывается по core;
-- один write path: `append → fsync → apply`.
+Per-core WAL (`core_0.wal`, `core_1.wal`, ...) best fits the thread-per-core model:
+- one writer per shard — no contention;
+- no shared mutable log state;
+- recovery is split by core;
+- one write path: `append → fsync → apply`.
 
-**Что фиксируется:**
+**What is recorded:**
 - BEGIN tx / transaction metadata;
 - INTENT (local operation / intent creation);
 - PREPARE;
@@ -269,13 +269,13 @@ Per-core WAL (`core_0.wal`, `core_1.wal`, ...) лучше всего подхо�
 - participant finalize COMMIT/ABORT;
 - checkpoint metadata.
 
-## Дизайн recovery при смене числа ядер
+## Recovery design when the core count changes
 
-### Почему обычный recovery ломается
+### Why normal recovery breaks
 
-Старые snapshot/WAL записаны при `owner_old = hash(key) % old_num_cores`. При рестарте с новым числом ядер routing меняется — часть ключей должна переехать.
+Old snapshots/WAL were written with `owner_old = hash(key) % old_num_cores`. Restarting with a new core count changes routing — some keys must move.
 
-### Поведение по умолчанию: fail-fast
+### Default behavior: fail-fast
 
 ```
 stored_num_cores != configured_num_cores
@@ -283,7 +283,7 @@ stored_num_cores != configured_num_cores
   → require --repartition-on-recovery
 ```
 
-Safest default: иначе можно поднять базу в неверном layout и получить silent corruption.
+Safest default: otherwise, the database could start with an incorrect layout and suffer silent corruption.
 
 ### Repartition recovery pipeline
 
@@ -296,28 +296,28 @@ Safest default: иначе можно поднять базу в неверно�
 6. Start serving traffic
 ```
 
-**Инварианты:**
-1. **Нет live-трафика** до завершения;
-2. **Old topology first** — все PREPARE/COMMIT/ABORT разбираются под старым num_cores;
-3. **Только committed state** переезжает — не intents;
-4. **Fresh durability boundary** — новые snapshot/WAL, не продолжение старых;
-5. **Topology metadata** — часть durability contract.
+**Invariants:**
+1. **No live traffic** until completion;
+2. **Old topology first** — all PREPARE/COMMIT/ABORT records are processed under the old num_cores;
+3. **Only committed state** moves — not intents;
+4. **Fresh durability boundary** — new snapshots/WAL, not a continuation of the old ones;
+5. **Topology metadata** is part of the durability contract.
 
-**MVCC history при repartition:** переносится только latest committed version per key. После crash нет живых reader snapshots, history не нужна. Для time-travel/CDC в будущем: `--repartition-preserve-history=true`.
+**MVCC history during repartition:** only the latest committed version per key is transferred. After a crash, no live reader snapshots remain, so history is unnecessary. For time-travel/CDC in the future: `--repartition-preserve-history=true`.
 
-## Roadmap реализации (статус)
+## Implementation roadmap (status)
 
-| Этап | Описание | Статус |
+| Stage | Description | Status |
 |------|----------|--------|
-| 1 | Transactional API skeleton (proto, tx_id, coordinator) | ✅ Реализовано |
-| 2 | MVCC + intents (storage versioning, visibility) | ✅ Реализовано |
-| 3 | OCC validation + 2PC (prepare, vote, finalize) | ✅ Реализовано |
-| 4 | WAL + recovery (per-core WAL, checkpoint, replay) | ✅ Реализовано |
-| 5 | Stale tx management (heartbeat, lease, reaper) | ✅ Реализовано |
-| 5.5 | Topology change recovery (repartition) | ✅ Реализовано |
-| 6 | Stronger isolation (rw validation → Serializable) | 🔜 Будущее |
+| 1 | Transactional API skeleton (proto, tx_id, coordinator) | ✅ Implemented |
+| 2 | MVCC + intents (storage versioning, visibility) | ✅ Implemented |
+| 3 | OCC validation + 2PC (prepare, vote, finalize) | ✅ Implemented |
+| 4 | WAL + recovery (per-core WAL, checkpoint, replay) | ✅ Implemented |
+| 5 | Stale tx management (heartbeat, lease, reaper) | ✅ Implemented |
+| 5.5 | Topology change recovery (repartition) | ✅ Implemented |
+| 6 | Stronger isolation (rw validation → Serializable) | 🔜 Future |
 
-## Итоговая модель
+## Final model
 
 ```
 Client
@@ -340,10 +340,10 @@ Client
        → resolve in-doubt tx
 ```
 
-## См. также
+## See also
 
-- [Transaction-TxCoordinator](Transaction-TxCoordinator) — реализация координатора
-- [Storage-StorageEngine](Storage-StorageEngine) — реализация MVCC-хранилища
-- [Transaction-Flow](Transaction-Flow) — полный flow транзакции
-- [Recovery](Recovery) — реализация crash recovery
-- [WAL](WAL) — реализация write-ahead log
+- [Transaction-TxCoordinator](Transaction-TxCoordinator) — coordinator implementation
+- [Storage-StorageEngine](Storage-StorageEngine) — MVCC storage implementation
+- [Transaction-Flow](Transaction-Flow) — complete transaction flow
+- [Recovery](Recovery) — crash recovery implementation
+- [WAL](WAL) — write-ahead log implementation

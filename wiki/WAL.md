@@ -1,47 +1,47 @@
 # WAL — Write-Ahead Log
 
-## Что это
+## Overview
 
-Модуль `src/wal/` реализует per-core write-ahead log для обеспечения durability. Включает четыре компонента:
+The `src/wal/` module implements a per-core write-ahead log for durability. It includes four components:
 
-- **`WalWriter`** — append-only запись с автоматическим LSN;
-- **`WalReader`** — последовательное чтение с обнаружением повреждений;
-- **`WalRecord`** — бинарный формат записи с CRC32c;
-- **`CRC32c`** — аппаратно-ускоренная контрольная сумма.
+- **`WalWriter`** — append-only writes with automatic LSN assignment;
+- **`WalReader`** — sequential reads with corruption detection;
+- **`WalRecord`** — binary record format with CRC32c;
+- **`CRC32c`** — hardware-accelerated checksum.
 
-## Зачем нужно
+## Motivation
 
-Без WAL нет durability (буква D в ACID). Принцип write-ahead:
+Without WAL there is no durability (the D in ACID). The write-ahead principle:
 
 ```
-1. Записать решение/изменение в WAL
+1. Write the decision/change to WAL
 2. fdatasync() WAL
-3. Только тогда считать изменение durable
-4. Применить к in-memory StorageEngine
+3. Only then consider the change durable
+4. Apply it to the in-memory StorageEngine
 ```
 
-Per-core WAL (один файл на ядро) идеально подходит thread-per-core модели:
-- один writer на shard — нет contention;
-- нет shared mutable log state между ядрами;
-- recovery естественно раскладывается по core.
+Per-core WAL (one file per core) fits the thread-per-core model perfectly:
+- one writer per shard — no contention;
+- no shared mutable log state between cores;
+- recovery naturally splits across cores.
 
-## Как работает
+## How it works
 
-### Типы WAL-записей
+### WAL record types
 
 ```
 WalRecordType (uint8_t):
-  TX_BEGIN          = 1    // Начало транзакции: snapshot_ts
+  TX_BEGIN          = 1    // Transaction start: snapshot_ts
   INTENT            = 2    // Write intent: key, value, is_deleted
   PREPARE           = 3    // 2PC prepare vote: vote_yes
-  COMMIT_DECISION   = 4    // Решение commit: commit_ts
-  ABORT_DECISION    = 5    // Решение abort
-  COMMIT_FINALIZE   = 6    // Финализация commit: commit_ts
-  ABORT_FINALIZE    = 7    // Финализация abort
-  CHECKPOINT        = 8    // Маркер checkpoint: snapshot_lsn
+  COMMIT_DECISION   = 4    // Commit decision: commit_ts
+  ABORT_DECISION    = 5    // Abort decision
+  COMMIT_FINALIZE   = 6    // Commit finalization: commit_ts
+  ABORT_FINALIZE    = 7    // Abort finalization
+  CHECKPOINT        = 8    // Checkpoint marker: snapshot_lsn
 ```
 
-### Бинарный формат записи
+### Binary record format
 
 ```mermaid
 graph LR
@@ -60,22 +60,22 @@ graph LR
     M --- RS --- L --- T --- P --- TX --- C --- PL
 ```
 
-**Детальный layout:**
+**Detailed layout:**
 
 ```
-Offset  Размер  Поле           Описание
-[0-3]   4B      magic          0xDB4C4F47 (идентификатор WAL)
-[4-7]   4B      record_size    Полный размер записи (header + payload)
-[8-15]  8B      lsn            Log Sequence Number (монотонно возрастает)
+Offset  Size    Field          Description
+[0-3]   4B      magic          0xDB4C4F47 (WAL identifier)
+[4-7]   4B      record_size    Full record size (header + payload)
+[8-15]  8B      lsn            Log Sequence Number (monotonically increasing)
 [16]    1B      type           WalRecordType (1-8)
-[17-19] 3B      padding        Нулевые байты
-[20-27] 8B      tx_id          ID транзакции
-[28-31] 4B      crc32c         Masked CRC32c всей записи
+[17-19] 3B      padding        Zero bytes
+[20-27] 8B      tx_id          Transaction ID
+[28-31] 4B      crc32c         Masked CRC32c of the entire record
 ```
 
-**Payload по типам:**
+**Payload by type:**
 
-| Тип | Payload | Размер |
+| Type | Payload | Size |
 |-----|---------|--------|
 | `TX_BEGIN` | `snapshot_ts` (uint64) | 8B |
 | `INTENT` | `key_sz` (uint32) + `key` + `val_sz` (uint32) + `value` + `is_deleted` (uint8) | Variable |
@@ -86,7 +86,7 @@ Offset  Размер  Поле           Описание
 | `ABORT_FINALIZE` | — | 0B |
 | `CHECKPOINT` | `snapshot_lsn` (uint64) | 8B |
 
-### Путь записи
+### Write path
 
 ```mermaid
 sequenceDiagram
@@ -99,61 +99,61 @@ sequenceDiagram
     WW->>WW: Serialize() → bytes
     WW->>FS: ::write(fd_, bytes)
 
-    Note over KV,FS: Для PREPARE — нужен Sync()
+    Note over KV,FS: PREPARE requires Sync()
     KV->>WW: Sync()
     WW->>FS: ::fdatasync(fd_)
-    Note over FS: Все данные гарантированно на диске
+    Note over FS: All data is guaranteed to be on disk
 ```
 
-**Семантика Sync:**
-- `Sync()` вызывается **только при PREPARE** — для гарантии durability перед отправкой YES-vote;
-- INTENT-записи группируются и sync'ятся вместе с PREPARE;
-- `fdatasync()` — синхронизирует данные, но не обязательно метаданные файла.
+**Sync semantics:**
+- `Sync()` is called **only at PREPARE** — to guarantee durability before sending a YES vote;
+- INTENT records are grouped and synced together with PREPARE;
+- `fdatasync()` syncs data, but not necessarily file metadata.
 
-**Group commit на уровне координатора.** Это описывает per-core WAL, которым управляет `KvExecutor` (PREPARE на
-participant core). У `TxCoordinator` — свой, отдельный Sync-путь на Core 0 для `COMMIT_DECISION`, и он **батчится**:
-вместо `Append()+Sync()` на каждую транзакцию координатор откладывает `Sync()` до периодического
-`FlushPendingCommits()` (интервал 1мс), который синкает разом все commit-решения, накопленные с прошлого раза.
-Причина — синхронный `fdatasync()` на каждый commit оказался throughput-потолком ~870 tx/s (замерено
-`bench/`-тестами); батчинг поднял его на ~64% без ослабления durability. Подробности — в
-[Transaction-TxCoordinator § Group commit](Transaction-TxCoordinator#group-commit--батчинг-fsync).
+**Coordinator-level group commit.** This describes the per-core WAL managed by `KvExecutor` (PREPARE on a
+participant core). `TxCoordinator` has its own, separate Sync path on Core 0 for `COMMIT_DECISION`, and it is **batched**:
+instead of `Append()+Sync()` for each transaction, the coordinator defers `Sync()` until the periodic
+`FlushPendingCommits()` (1ms interval), which syncs all commit decisions accumulated since the previous flush at once.
+The reason is that synchronous `fdatasync()` on every commit imposed a throughput ceiling of ~870 tx/s (measured
+by `bench/` tests); batching increased it by ~64% without weakening durability. See
+[Transaction-TxCoordinator § Group commit](Transaction-TxCoordinator#group-commit--fsync-batching) for details.
 
-### Путь чтения и recovery
+### Read and recovery path
 
 ```mermaid
 flowchart TD
-    START["WalReader::Next()"] --> READ_HDR["Прочитать 32-byte header"]
-    READ_HDR --> VALID_HDR{"header корректен?<br/>(size, offset)"}
-    VALID_HDR -->|Нет| CORRUPT["corrupted_tail_ = true<br/>return nullopt"]
-    VALID_HDR -->|Да| READ_FULL["Прочитать полную запись"]
+    START["WalReader::Next()"] --> READ_HDR["Read 32-byte header"]
+    READ_HDR --> VALID_HDR{"Valid header?<br/>(size, offset)"}
+    VALID_HDR -->|No| CORRUPT["corrupted_tail_ = true<br/>return nullopt"]
+    VALID_HDR -->|Yes| READ_FULL["Read full record"]
     READ_FULL --> DESER["WalRecord::Deserialize()"]
-    DESER --> CRC_OK{"CRC32c<br/>совпадает?"}
-    CRC_OK -->|Нет| CORRUPT
-    CRC_OK -->|Да| ADVANCE["offset_ += record_size<br/>return record"]
+    DESER --> CRC_OK{"CRC32c<br/>matches?"}
+    CRC_OK -->|No| CORRUPT
+    CRC_OK -->|Yes| ADVANCE["offset_ += record_size<br/>return record"]
 ```
 
-### Обработка повреждённого хвоста
+### Handling a corrupted tail
 
-При открытии существующего WAL-файла `WalWriter`:
+When opening an existing WAL file, `WalWriter`:
 
-1. Читает все записи через `WalReader`;
-2. Если `HasCorruptedTail()` — обрезает файл до `ValidOffset()` (последняя целая запись);
-3. Вызывает `fdatasync()` для фиксации обрезки;
-4. Продолжает с `max_lsn + 1`.
+1. Reads all records through `WalReader`;
+2. If `HasCorruptedTail()` — truncates the file to `ValidOffset()` (the last complete record);
+3. Calls `fdatasync()` to persist the truncation;
+4. Continues from `max_lsn + 1`.
 
-Это гарантирует, что частичная запись при crash не повредит последующие операции.
+This guarantees that a partial write during a crash will not affect subsequent operations.
 
 ### CRC32c
 
-**Аппаратное ускорение (SSE4.2):**
-- Использует intrinsics `_mm_crc32_u64`, `_mm_crc32_u32`, `_mm_crc32_u8`;
-- Доступно на x86-64 с SSE4.2;
-- ~10x быстрее программной реализации для больших буферов.
+**Hardware acceleration (SSE4.2):**
+- Uses the `_mm_crc32_u64`, `_mm_crc32_u32`, `_mm_crc32_u8` intrinsics;
+- Available on x86-64 with SSE4.2;
+- ~10x faster than the software implementation for large buffers.
 
-**Программный fallback:**
-- Lookup-таблица на 256 записей, сгенерированная в compile-time (`constexpr`);
-- Полином Кастаньоли: `0x82F63B78`;
-- Побайтовая обработка.
+**Software fallback:**
+- A 256-entry lookup table generated at compile time (`constexpr`);
+- Castagnoli polynomial: `0x82F63B78`;
+- Byte-by-byte processing.
 
 **LevelDB-style masking:**
 
@@ -165,12 +165,12 @@ uint32_t Crc32cUnmask(uint32_t masked);
 // crc = rotate_right((masked - 0xa282ead8), 17)
 ```
 
-Зачем маскирование:
-- Без маскирования полностью нулевой блок даёт CRC = 0;
-- Маскирование предотвращает false positive на неинициализированной памяти;
-- Тот же подход, что в LevelDB и RocksDB.
+Why masking is needed:
+- Without masking, an all-zero block produces CRC = 0;
+- Masking prevents false positives on uninitialized memory;
+- The same approach is used in LevelDB and RocksDB.
 
-## Публичный API
+## Public API
 
 ### `WalWriter`
 
@@ -178,22 +178,22 @@ uint32_t Crc32cUnmask(uint32_t masked);
 class WalWriter {
 public:
     explicit WalWriter(const std::string& path);
-    // Открывает/создаёт WAL-файл.
-    // Если файл существует — читает все записи, обрезает повреждённый хвост,
-    // продолжает с max_lsn + 1.
+    // Opens/creates a WAL file.
+    // If the file exists, reads all records, truncates the corrupted tail,
+    // and continues from max_lsn + 1.
 
     void Append(WalRecord record);
-    // Присваивает record.lsn = current_lsn_++
-    // Сериализует и записывает в файл.
+    // Assigns record.lsn = current_lsn_++
+    // Serializes and writes to the file.
 
     void Sync();
-    // fdatasync() — все Append с последнего Sync на диске.
+    // fdatasync() — all Appends since the last Sync are on disk.
 
     uint64_t CurrentLsn() const noexcept;
-    // Следующий LSN, который будет присвоен.
+    // The next LSN to be assigned.
 
     const std::string& Path() const noexcept;
-    // Путь к WAL-файлу.
+    // Path to the WAL file.
 };
 ```
 
@@ -203,19 +203,19 @@ public:
 class WalReader {
 public:
     explicit WalReader(const std::string& path);
-    // Открывает WAL-файл для чтения.
+    // Opens a WAL file for reading.
 
     std::optional<WalRecord> Next();
-    // Читает следующую запись. nullopt при EOF или повреждении.
+    // Reads the next record. nullopt on EOF or corruption.
 
     std::vector<WalRecord> ReadAll(uint64_t min_lsn = 0);
-    // Читает все записи с lsn > min_lsn.
+    // Reads all records with lsn > min_lsn.
 
     bool HasCorruptedTail() const noexcept;
-    // true если обнаружена неполная/повреждённая запись.
+    // true if an incomplete/corrupted record is detected.
 
     size_t ValidOffset() const noexcept;
-    // Offset после последней валидной записи (для обрезки).
+    // Offset after the last valid record (for truncation).
 };
 ```
 
@@ -227,7 +227,7 @@ struct WalRecord {
     uint64_t lsn{0};
     uint64_t tx_id{0};
 
-    // Payload-поля (заполняются по типу):
+    // Payload fields (populated according to type):
     uint64_t snapshot_ts{0};      // TX_BEGIN
     std::string key;               // INTENT
     BinaryValue value;             // INTENT
@@ -241,35 +241,35 @@ struct WalRecord {
 };
 ```
 
-### CRC32c функции
+### CRC32c functions
 
 ```cpp
-inline uint32_t Crc32c(const void* data, size_t size);     // Вычислить CRC32c
-inline uint32_t Crc32cMask(uint32_t crc);                   // Замаскировать
-inline uint32_t Crc32cUnmask(uint32_t masked);              // Размаскировать
+inline uint32_t Crc32c(const void* data, size_t size);     // Compute CRC32c
+inline uint32_t Crc32cMask(uint32_t crc);                   // Mask
+inline uint32_t Crc32cUnmask(uint32_t masked);              // Unmask
 ```
 
-## Инварианты
+## Invariants
 
-1. **LSN монотонно возрастает** — никогда не переиспользуется и не сбрасывается;
-2. **LSN начинается с 1** (не 0);
-3. **Write-ahead guarantee** — запись в WAL перед мутацией StorageEngine;
-4. **Sync при PREPARE** — `fdatasync()` перед отправкой YES-vote;
-5. **Повреждённый хвост обрезается** — неполная запись не влияет на recovery;
-6. **CRC32c на каждой записи** — целостность гарантирована.
+1. **LSN increases monotonically** — never reused or reset;
+2. **LSN starts at 1** (not 0);
+3. **Write-ahead guarantee** — write to WAL before mutating StorageEngine;
+4. **Sync at PREPARE** — `fdatasync()` before sending a YES vote;
+5. **Corrupted tails are truncated** — an incomplete record does not affect recovery;
+6. **CRC32c on every record** — integrity is guaranteed.
 
-## Связи с другими модулями
+## Relationships with other modules
 
-| Модуль | Взаимодействие |
+| Module | Interaction |
 |--------|---------------|
-| [Execution-KvExecutor](Execution-KvExecutor) | Вызывает `Append()` для INTENT, PREPARE, COMMIT/ABORT_FINALIZE; `Sync()` при PREPARE |
-| [Transaction-TxCoordinator](Transaction-TxCoordinator) | Вызывает `Append()` для TX_BEGIN, COMMIT/ABORT_DECISION; `Sync()` для COMMIT_DECISION батчится через `FlushPendingCommits()` (group commit), а не идёт на каждую транзакцию |
-| [Recovery](Recovery) | `WalReader::ReadAll()` для replay при recovery |
-| [Checkpoint](Checkpoint) | CHECKPOINT-запись фиксирует snapshot LSN |
+| [Execution-KvExecutor](Execution-KvExecutor) | Calls `Append()` for INTENT, PREPARE, COMMIT/ABORT_FINALIZE; `Sync()` at PREPARE |
+| [Transaction-TxCoordinator](Transaction-TxCoordinator) | Calls `Append()` for TX_BEGIN, COMMIT/ABORT_DECISION; `Sync()` for COMMIT_DECISION is batched through `FlushPendingCommits()` (group commit), rather than performed for every transaction |
+| [Recovery](Recovery) | `WalReader::ReadAll()` for replay during recovery |
+| [Checkpoint](Checkpoint) | A CHECKPOINT record stores the snapshot LSN |
 
-## См. также
+## See also
 
-- [Recovery](Recovery) — replay WAL при восстановлении после crash
-- [Checkpoint](Checkpoint) — snapshot, который сокращает объём WAL replay
-- [Execution-KvExecutor](Execution-KvExecutor) — точки интеграции с WAL
-- [Storage-StorageEngine](Storage-StorageEngine) — MVCC-хранилище, защищаемое WAL
+- [Recovery](Recovery) — WAL replay during crash recovery
+- [Checkpoint](Checkpoint) — a snapshot that reduces WAL replay volume
+- [Execution-KvExecutor](Execution-KvExecutor) — WAL integration points
+- [Storage-StorageEngine](Storage-StorageEngine) — the MVCC store protected by WAL

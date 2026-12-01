@@ -1,73 +1,73 @@
-# Storage-StorageEngine — MVCC-хранилище
+# Storage-StorageEngine — MVCC storage
 
-## Что это
+## What it is
 
-`StorageEngine` (`src/storage/storage_engine.h`) — per-core хранилище данных с поддержкой Multi-Version Concurrency Control (MVCC). Каждое ядро владеет одним экземпляром `StorageEngine`, управляющим своей партицией ключей.
+`StorageEngine` (`src/storage/storage_engine.h`) is a per-core data store supporting Multi-Version Concurrency Control (MVCC). Each core owns one `StorageEngine` instance managing its key partition.
 
-## Зачем нужно
+## Why it is needed
 
-В thread-per-core архитектуре каждый ключ принадлежит ровно одному ядру (`hash(key) % num_cores`). `StorageEngine` обеспечивает:
+In the thread-per-core architecture, each key belongs to exactly one core (`hash(key) % num_cores`). `StorageEngine` provides:
 
-- **Snapshot Isolation** — транзакции читают консистентный срез данных на `snapshot_ts`;
-- **Write intents** — uncommitted записи видны только своей транзакции;
-- **OCC validation** — оптимистичная проверка конфликтов при `PREPARE`;
-- **Garbage collection** — очистка устаревших версий по watermark.
+- **Snapshot Isolation** — transactions read a consistent snapshot of data at `snapshot_ts`;
+- **Write intents** — uncommitted writes are visible only to their own transaction;
+- **OCC validation** — optimistic conflict checking at `PREPARE`;
+- **Garbage collection** — cleanup of obsolete versions based on a watermark.
 
-Данные не разделяются между ядрами через locks — каждый `StorageEngine` работает single-threaded на своём ядре.
+Data is not shared between cores through locks — each `StorageEngine` runs single-threaded on its own core.
 
-## Как работает
+## How it works
 
-### Структуры данных
+### Data structures
 
-#### `VersionedValue` — одна версия значения
+#### `VersionedValue` — one value version
 
 ```cpp
 struct VersionedValue {
-    uint64_t commit_ts{0};       // Timestamp коммита (0 = intent)
-    BinaryValue value;            // Значение
-    uint64_t tx_id{0};           // ID транзакции-владельца (0 = committed)
+    uint64_t commit_ts{0};       // Commit timestamp (0 = intent)
+    BinaryValue value;            // Value
+    uint64_t tx_id{0};           // Owning transaction ID (0 = committed)
     bool is_intent{false};       // true = uncommitted write intent
-    bool is_deleted{false};      // true = tombstone (удаление)
+    bool is_deleted{false};      // true = tombstone (deletion)
 };
 ```
 
-#### Внутренние структуры `StorageEngine`
+#### Internal `StorageEngine` structures
 
 ```cpp
-// Простое KV для нетранзакционных операций
+// Simple KV for non-transactional operations
 std::unordered_map<std::string, BinaryValue> data_;
 
-// MVCC version chains: ключ → [oldest_version, ..., newest_version]
+// MVCC version chains: key → [oldest_version, ..., newest_version]
 std::unordered_map<std::string, std::vector<VersionedValue>> versions_;
 
-// Индекс intent'ов: tx_id → {ключи с intent'ами}
+// Intent index: tx_id → {keys with intents}
 std::unordered_map<uint64_t, std::unordered_set<std::string>> tx_intents_;
 
-// Read set: tx_id → {прочитанные ключи} (mutable для const MvccGet)
+// Read set: tx_id → {read keys} (mutable for const MvccGet)
 mutable std::unordered_map<uint64_t, std::unordered_set<std::string>> tx_read_set_;
 ```
 
-### Жизненный цикл version chain
+### Version chain lifecycle
 
 ```mermaid
 graph TD
-    subgraph "Пустой ключ"
+    subgraph "Empty key"
         E["versions_['key'] = ∅"]
     end
 
-    subgraph "После WriteIntent(tx=1)"
+    subgraph "After WriteIntent(tx=1)"
         I1["[{commit_ts:0, tx_id:1, is_intent:true, value:'A'}]"]
     end
 
-    subgraph "После CommitTransaction(tx=1, commit_ts=100)"
+    subgraph "After CommitTransaction(tx=1, commit_ts=100)"
         C1["[{commit_ts:100, tx_id:0, is_intent:false, value:'A'}]"]
     end
 
-    subgraph "После WriteIntent(tx=2) + CommitTransaction(tx=2, commit_ts=200)"
+    subgraph "After WriteIntent(tx=2) + CommitTransaction(tx=2, commit_ts=200)"
         C2["[{commit_ts:100, value:'A'}, {commit_ts:200, value:'B'}]"]
     end
 
-    subgraph "После GarbageCollect(watermark=150)"
+    subgraph "After GarbageCollect(watermark=150)"
         GC["[{commit_ts:200, value:'B'}]"]
     end
 
@@ -77,62 +77,62 @@ graph TD
     C2 -->|"GC(watermark=150)"| GC
 ```
 
-### Алгоритм MVCC-чтения (Snapshot Isolation)
+### MVCC read algorithm (Snapshot Isolation)
 
 ```mermaid
 flowchart TD
-    START["MvccGet(key, snapshot_ts, tx_id)"] --> FIND["Найти version chain для key"]
-    FIND --> EMPTY{"Цепочка<br/>пуста?"}
-    EMPTY -->|Да| NOT_FOUND["return {found: false}"]
-    EMPTY -->|Нет| SCAN["Сканируем с конца (newest → oldest)"]
-    SCAN --> CHECK["Текущая версия v"]
+    START["MvccGet(key, snapshot_ts, tx_id)"] --> FIND["Find the version chain for key"]
+    FIND --> EMPTY{"Is the chain<br/>empty?"}
+    EMPTY -->|Yes| NOT_FOUND["return {found: false}"]
+    EMPTY -->|No| SCAN["Scan from the end (newest → oldest)"]
+    SCAN --> CHECK["Current version v"]
     CHECK --> IS_OWN{"v.is_intent &&<br/>v.tx_id == tx_id?"}
-    IS_OWN -->|Да| RETURN_OWN["return v.value (own write)"]
-    IS_OWN -->|Нет| IS_FOREIGN{"v.is_intent &&<br/>v.tx_id ≠ tx_id?"}
-    IS_FOREIGN -->|Да| NEXT["Пропустить, следующая версия"]
-    IS_FOREIGN -->|Нет| IS_VISIBLE{"v.commit_ts ≤<br/>snapshot_ts?"}
-    IS_VISIBLE -->|Да| RETURN_COMMITTED["Записать key в read_set<br/>return v.value"]
-    IS_VISIBLE -->|Нет| NEXT
-    NEXT --> MORE{"Ещё<br/>версии?"}
-    MORE -->|Да| CHECK
-    MORE -->|Нет| NOT_FOUND
+    IS_OWN -->|Yes| RETURN_OWN["return v.value (own write)"]
+    IS_OWN -->|No| IS_FOREIGN{"v.is_intent &&<br/>v.tx_id ≠ tx_id?"}
+    IS_FOREIGN -->|Yes| NEXT["Skip, next version"]
+    IS_FOREIGN -->|No| IS_VISIBLE{"v.commit_ts ≤<br/>snapshot_ts?"}
+    IS_VISIBLE -->|Yes| RETURN_COMMITTED["Record key in read_set<br/>return v.value"]
+    IS_VISIBLE -->|No| NEXT
+    NEXT --> MORE{"More<br/>versions?"}
+    MORE -->|Yes| CHECK
+    MORE -->|No| NOT_FOUND
 ```
 
-**Ключевой инвариант**: собственные intent'ы всегда видны своей транзакции, независимо от `snapshot_ts`.
+**Key invariant**: a transaction's own intents are always visible to it, regardless of `snapshot_ts`.
 
-### Обнаружение write-write конфликтов
+### Write-write conflict detection
 
 ```mermaid
 flowchart TD
-    START["WriteIntent(key, value, tx_id)"] --> CHAIN["Получить version chain"]
-    CHAIN --> TOP{"Есть ли<br/>верхняя версия?"}
-    TOP -->|Нет| APPEND["Добавить intent в цепочку<br/>return OK"]
-    TOP -->|Да| IS_INTENT{"Верхняя версия<br/>is_intent?"}
-    IS_INTENT -->|Нет| APPEND
-    IS_INTENT -->|Да| SAME_TX{"tx_id<br/>совпадает?"}
-    SAME_TX -->|Да| UPDATE["Обновить value в существующем intent<br/>return OK"]
-    SAME_TX -->|Нет| CONFLICT["return WRITE_CONFLICT"]
+    START["WriteIntent(key, value, tx_id)"] --> CHAIN["Get the version chain"]
+    CHAIN --> TOP{"Does a top<br/>version exist?"}
+    TOP -->|No| APPEND["Append intent to the chain<br/>return OK"]
+    TOP -->|Yes| IS_INTENT{"Top version<br/>is_intent?"}
+    IS_INTENT -->|No| APPEND
+    IS_INTENT -->|Yes| SAME_TX{"Does tx_id<br/>match?"}
+    SAME_TX -->|Yes| UPDATE["Update value in the existing intent<br/>return OK"]
+    SAME_TX -->|No| CONFLICT["return WRITE_CONFLICT"]
 ```
 
-## Публичный API
+## Public API
 
-### Нетранзакционные операции
+### Non-transactional operations
 
 ```cpp
 void Set(const std::string& key, BinaryValue value);
-// Безусловная запись в data_ map.
+// Unconditional write to the data_ map.
 
 [[nodiscard]] std::optional<BinaryValue> Get(const std::string& key) const;
-// Чтение из data_ map. nullopt если ключ не найден.
+// Read from the data_ map. nullopt if the key is not found.
 
 void Delete(const std::string& key);
-// Удаление из data_ map.
+// Delete from the data_ map.
 
 [[nodiscard]] std::size_t Size() const noexcept;
-// Количество ключей в data_ map.
+// Number of keys in the data_ map.
 ```
 
-### MVCC-чтение
+### MVCC read
 
 ```cpp
 [[nodiscard]] MvccReadResult MvccGet(const std::string& key,
@@ -140,16 +140,16 @@ void Delete(const std::string& key);
                                      uint64_t tx_id) const;
 ```
 
-Возвращает:
+Returns:
 ```cpp
 struct MvccReadResult {
-    bool found{false};       // Видимая версия найдена
-    BinaryValue value;        // Значение (пусто если !found)
-    bool is_deleted{false};  // Версия — tombstone
+    bool found{false};       // A visible version was found
+    BinaryValue value;        // Value (empty if !found)
+    bool is_deleted{false};  // The version is a tombstone
 };
 ```
 
-### MVCC-запись (intent)
+### MVCC write (intent)
 
 ```cpp
 WriteIntentResult WriteIntent(const std::string& key,
@@ -157,104 +157,104 @@ WriteIntentResult WriteIntent(const std::string& key,
                               uint64_t tx_id);
 ```
 
-Возвращает:
+Returns:
 ```cpp
 enum class WriteIntentResult : uint8_t {
-    OK,              // Intent создан/обновлён
-    WRITE_CONFLICT,  // Другая транзакция уже имеет intent на этот ключ
+    OK,              // Intent created/updated
+    WRITE_CONFLICT,  // Another transaction already has an intent on this key
 };
 ```
 
-### Учёт конфликтов для retry-backoff
+### Conflict tracking for retry-backoff
 
 ```cpp
 uint32_t NoteWriteIntentOutcome(uint64_t tx_id, WriteIntentResult result);
 ```
 
-Вызывается вызывающей стороной (`KvExecutor`) сразу после `WriteIntent`. Хранит per-tx счётчик `conflict_streaks_["tx_id"]` подряд идущих write-write конфликтов:
-- `result == OK` → счётчик для `tx_id` сбрасывается, возвращается `0`;
-- `result == WRITE_CONFLICT` → счётчик инкрементируется и возвращается новое значение.
+Called by the caller (`KvExecutor`) immediately after `WriteIntent`. Maintains a per-tx counter `conflict_streaks_["tx_id"]` of consecutive write-write conflicts:
+- `result == OK` → the counter for `tx_id` is reset, returns `0`;
+- `result == WRITE_CONFLICT` → the counter is incremented and the new value is returned.
 
-Значение используется `KvExecutor` для расчёта `retry_after_ms` (`core/backoff.h::ComputeBackoffMs`) — см. раздел «Priority + retry-backoff» в [[Design-MVCC-Transactions]]. Сам конфликт это **не разрешает** — `WriteIntent` остаётся чистым no-wait, счётчик влияет только на подсказку backoff, возвращаемую клиенту.
+The value is used by `KvExecutor` to calculate `retry_after_ms` (`core/backoff.h::ComputeBackoffMs`) — see the “Priority + retry-backoff” section in [[Design-MVCC-Transactions]]. This **does not resolve** the conflict itself — `WriteIntent` remains purely no-wait; the counter affects only the backoff hint returned to the client.
 
-Счётчик для `tx_id` очищается также в `CommitTransaction` и `AbortTransaction` (до early-return по отсутствию intent'ов транзакции — иначе tx, которая ни разу не получила ни одного intent-а, оставляла бы висящую запись в map навсегда).
+The counter for `tx_id` is also cleared in `CommitTransaction` and `AbortTransaction` (before the early return for a transaction with no intents — otherwise, a tx that never acquired any intent would leave a dangling entry in the map forever).
 
-### Финализация транзакций
+### Transaction finalization
 
 ```cpp
 void CommitTransaction(uint64_t tx_id, uint64_t commit_ts);
-// Промоутит все intent'ы транзакции в committed versions с commit_ts.
-// is_intent → false, commit_ts → заданный, tx_id → 0.
-// Также очищает conflict_streaks_[tx_id].
+// Promotes all transaction intents to committed versions with commit_ts.
+// is_intent → false, commit_ts → specified value, tx_id → 0.
+// Also clears conflict_streaks_[tx_id].
 
 void AbortTransaction(uint64_t tx_id);
-// Удаляет все intent'ы транзакции из version chains.
-// Также очищает conflict_streaks_[tx_id].
+// Removes all transaction intents from version chains.
+// Also clears conflict_streaks_[tx_id].
 ```
 
-### OCC-валидация (2PC Prepare)
+### OCC validation (2PC Prepare)
 
 ```cpp
 [[nodiscard]] PrepareResult ValidatePrepare(uint64_t tx_id) const;
 ```
 
-Возвращает:
+Returns:
 ```cpp
 struct PrepareResult {
-    bool can_commit{false};  // Все intent'ы на месте
-    std::string reason;      // Причина отказа (пусто если can_commit)
+    bool can_commit{false};  // All intents are in place
+    std::string reason;      // Rejection reason (empty if can_commit)
 };
 ```
 
-Проверяет для каждого ключа в `tx_intents_[tx_id]`:
-1. Version chain существует;
-2. Верхняя версия — intent;
-3. Intent принадлежит этой транзакции (не был заменён).
+Checks for each key in `tx_intents_[tx_id]`:
+1. The version chain exists;
+2. The top version is an intent;
+3. The intent belongs to this transaction (has not been replaced).
 
 ### Garbage Collection
 
 ```cpp
 size_t GarbageCollect(uint64_t watermark);
-// Удаляет committed версии с commit_ts < watermark.
-// ВСЕГДА сохраняет последнюю committed версию каждого ключа.
-// Удаляет tombstone, если он единственная версия и commit_ts < watermark.
-// Возвращает количество удалённых версий.
+// Removes committed versions with commit_ts < watermark.
+// ALWAYS retains the latest committed version of each key.
+// Removes a tombstone if it is the only version and commit_ts < watermark.
+// Returns the number of removed versions.
 ```
 
-### Утилиты
+### Utilities
 
 ```cpp
 [[nodiscard]] const std::unordered_set<std::string>* GetReadSet(uint64_t tx_id) const;
-// Read set для conflict detection (используется TxCoordinator).
+// Read set for conflict detection (used by TxCoordinator).
 
 void ForEachLatestCommitted(
     std::function<void(const std::string& key, const BinaryValue& value,
                        uint64_t commit_ts, bool is_deleted)> callback) const;
-// Итерация по всем ключам с их последней committed версией.
-// Используется для checkpoint'а и repartition.
+// Iterates over all keys with their latest committed version.
+// Used for checkpointing and repartition.
 
 void RestoreCommitted(const std::string& key, BinaryValue value,
                       uint64_t commit_ts, bool is_deleted);
-// Добавляет committed версию в version chain.
-// Используется при recovery из checkpoint.
+// Adds a committed version to the version chain.
+// Used during recovery from a checkpoint.
 
 void Clear();
-// Очищает все данные, версии, intent'ы и read set'ы.
+// Clears all data, versions, intents, and read sets.
 ```
 
-## Связи с другими модулями
+## Relationships with other modules
 
-| Модуль | Взаимодействие |
+| Module | Interaction |
 |--------|---------------|
-| [Execution-KvExecutor](Execution-KvExecutor) | Вызывает Get/Set/MvccGet/WriteIntent/CommitTransaction/AbortTransaction |
-| [Checkpoint](Checkpoint) | `ForEachLatestCommitted()` при записи snapshot; `RestoreCommitted()` при загрузке |
-| [Recovery](Recovery) | `RecoverCore()` replay'ит WAL через WriteIntent/CommitTransaction/AbortTransaction |
-| [Router](Router) | Каждый Router имеет callback к локальному KvExecutor → StorageEngine |
+| [Execution-KvExecutor](Execution-KvExecutor) | Calls Get/Set/MvccGet/WriteIntent/CommitTransaction/AbortTransaction |
+| [Checkpoint](Checkpoint) | `ForEachLatestCommitted()` when writing a snapshot; `RestoreCommitted()` when loading |
+| [Recovery](Recovery) | `RecoverCore()` replays WAL through WriteIntent/CommitTransaction/AbortTransaction |
+| [Router](Router) | Each Router has a callback to the local KvExecutor → StorageEngine |
 
-## См. также
+## See also
 
-- [Execution-KvExecutor](Execution-KvExecutor) — dispatch операций к StorageEngine
-- [Transaction-TxCoordinator](Transaction-TxCoordinator) — 2PC координация, использующая ValidatePrepare
-- [WAL](WAL) — write-ahead log перед мутациями StorageEngine
-- [Checkpoint](Checkpoint) — сериализация StorageEngine в snapshot
-- [Transaction-Flow](Transaction-Flow) — полный путь транзакции через 2PC
+- [Execution-KvExecutor](Execution-KvExecutor) — dispatching operations to StorageEngine
+- [Transaction-TxCoordinator](Transaction-TxCoordinator) — 2PC coordination using ValidatePrepare
+- [WAL](WAL) — write-ahead log before StorageEngine mutations
+- [Checkpoint](Checkpoint) — serializing StorageEngine into a snapshot
+- [Transaction-Flow](Transaction-Flow) — complete transaction path through 2PC

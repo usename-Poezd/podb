@@ -1,22 +1,22 @@
-# Core-Worker — Runtime ядра
+# Core-Worker — Core runtime
 
-## Что это
+## What it is
 
-`Worker` (`src/core/worker.h`) — runtime-инфраструктура для каждого ядра. Управляет event loop, gRPC-сервером (только Core 0), задачной очередью и привязкой к CPU.
+`Worker` (`src/core/worker.h`) is the runtime infrastructure for each core. It manages the event loop, gRPC server (Core 0 only), task queue, and CPU affinity.
 
-## Зачем нужно
+## Why it is needed
 
-Thread-per-core модель требует, чтобы каждый поток:
-- крутил собственный event loop (нет общего thread pool);
-- был привязан к конкретному CPU (`pthread_setaffinity_np`);
-- принимал задачи от других ядер без блокировок;
-- Core 0 дополнительно обслуживал внешний gRPC.
+The thread-per-core model requires each thread to:
+- run its own event loop (no shared thread pool);
+- be pinned to a specific CPU (`pthread_setaffinity_np`);
+- receive tasks from other cores without locks;
+- additionally serve external gRPC on Core 0.
 
-`Worker` инкапсулирует всё это, не зная бизнес-логики GET/SET/TX.
+`Worker` encapsulates all of this without knowing the GET/SET/TX business logic.
 
-## Как работает
+## How it works
 
-### Два режима работы
+### Two operating modes
 
 ```mermaid
 graph LR
@@ -35,16 +35,16 @@ graph LR
     end
 ```
 
-| Режим | Ядро | gRPC | Event Loop | Task Queue |
+| Mode | Core | gRPC | Event Loop | Task Queue |
 |-------|------|------|-----------|------------|
-| `Ingress` | Core 0 | Да | `io_context` + `grpc_context` | Да (для ответов) |
-| `WorkerOnly` | 1..N | Нет | Только `io_context` | Да (для запросов) |
+| `Ingress` | Core 0 | Yes | `io_context` + `grpc_context` | Yes (for responses) |
+| `WorkerOnly` | 1..N | No | Only `io_context` | Yes (for requests) |
 
 ### Inter-core transport: ConcurrentQueue + eventfd
 
 ```mermaid
 sequenceDiagram
-    participant S as Sender (любое ядро)
+    participant S as Sender (any core)
     participant Q as ConcurrentQueue
     participant EFD as eventfd
     participant R as Receiver Worker
@@ -53,14 +53,14 @@ sequenceDiagram
     S->>EFD: write(1) — wake notification
     EFD-->>R: async_read_some triggers
     R->>Q: dequeue all tasks (drain)
-    R->>R: task_processor_(task) для каждого
+    R->>R: task_processor_(task) for each
     R->>EFD: async_read_some (re-arm)
 ```
 
-- **ConcurrentQueue** (`moodycamel::ConcurrentQueue`) — lock-free очередь, wait-free push;
-- **eventfd** — ядерный примитив для wake-up (`EFD_NONBLOCK | EFD_SEMAPHORE`);
-- **Drain-on-wake** — при пробуждении worker вычитывает **все** задачи из очереди, не по одной;
-- **stream_descriptor** — обёртка boost::asio для интеграции eventfd в event loop.
+- **ConcurrentQueue** (`moodycamel::ConcurrentQueue`) — lock-free queue, wait-free push;
+- **eventfd** — a kernel wake-up primitive (`EFD_NONBLOCK | EFD_SEMAPHORE`);
+- **Drain-on-wake** — when awakened, the worker reads **all** tasks from the queue, not one at a time;
+- **stream_descriptor** — a boost::asio wrapper for integrating eventfd into the event loop.
 
 ### CPU Affinity
 
@@ -73,9 +73,9 @@ void SetCpuAffinity() {
 }
 ```
 
-- Привязывает поток к конкретному аппаратному ядру;
-- Уменьшает context switches и улучшает cache locality;
-- Требует `--privileged` в Docker (или `CAP_SYS_NICE`).
+- Pins the thread to a specific hardware core;
+- Reduces context switches and improves cache locality;
+- Requires `--privileged` in Docker (or `CAP_SYS_NICE`).
 
 ### Cache-line alignment
 
@@ -83,78 +83,78 @@ void SetCpuAffinity() {
 class alignas(64) Worker { ... };
 ```
 
-`alignas(64)` предотвращает false sharing — объекты Worker разных ядер не попадают в одну cache line.
+`alignas(64)` prevents false sharing — Worker objects for different cores do not share a cache line.
 
 ### Startup barrier
 
-Барьер готовности гарантирует, что gRPC-сервер не начнёт принимать запросы до того, как все worker-ядра будут готовы:
+The readiness barrier ensures that the gRPC server does not start accepting requests until all worker cores are ready:
 
 ```
 main():
-  workers[1..N]->Start()       // запуск потоков
+  workers[1..N]->Start()       // start threads
   for each worker:
-    while(!worker->IsReady())  // spin-wait на atomic<bool>
+    while(!worker->IsReady())  // spin-wait on atomic<bool>
       yield()
-  workers[0]->StartSync()     // запуск Core 0 (gRPC)
+  workers[0]->StartSync()     // start Core 0 (gRPC)
 ```
 
-## Публичный API
+## Public API
 
-### Конструктор и lifecycle
+### Constructor and lifecycle
 
 ```cpp
 Worker(int core_id, WorkerMode mode, int port);
-~Worker();              // Останавливает event loop, закрывает eventfd
+~Worker();              // Stops the event loop, closes eventfd
 
-void Start();           // Запускает worker в отдельном потоке
-void StartSync();       // Запускает event loop в текущем потоке (для Core 0)
-void Stop();            // Сигнализирует остановку, shutdown gRPC
-void Join();            // Ожидает завершения потока
-bool IsReady() const;   // atomic: true когда event loop запущен
+void Start();           // Starts the worker in a separate thread
+void StartSync();       // Starts the event loop in the current thread (for Core 0)
+void Stop();            // Signals a stop, shuts down gRPC
+void Join();            // Waits for the thread to finish
+bool IsReady() const;   // atomic: true when the event loop has started
 ```
 
-### gRPC (только Ingress)
+### gRPC (Ingress only)
 
 ```cpp
 void RegisterGrpcService(grpc::Service* service);
-    // Регистрирует gRPC-сервис (no-op на WorkerOnly)
+    // Registers the gRPC service (no-op on WorkerOnly)
 
 void AddStartupTask(std::function<void()> task);
-    // Задача инициализации после старта gRPC (no-op на WorkerOnly)
+    // Initialization task after gRPC starts (no-op on WorkerOnly)
 
 agrpc::GrpcContext& GetGrpcContext();
-    // gRPC context для async операций (assert на WorkerOnly)
+    // gRPC context for async operations (assert on WorkerOnly)
 
 boost::asio::io_context& GetIoContext();
-    // Event loop context (доступен на обоих режимах)
+    // Event loop context (available in both modes)
 ```
 
 ### Task transport
 
 ```cpp
 void SetTaskProcessor(std::function<void(Task)> processor);
-    // Устанавливает callback обработки входящих задач.
+    // Sets the callback for processing incoming tasks.
     // Core 0: processor = CoreDispatcher::Dispatch
     // Cores 1..N: processor = Router::RouteTask
 
 void PushTask(Task task);
-    // Помещает задачу в очередь и будит worker через eventfd.
-    // Thread-safe, lock-free, вызывается с любого ядра.
+    // Enqueues the task and wakes the worker through eventfd.
+    // Thread-safe, lock-free, callable from any core.
 ```
 
-## Связи с другими модулями
+## Relationships with other modules
 
-| Модуль | Взаимодействие |
+| Module | Interaction |
 |--------|---------------|
-| `main.cpp` | Создаёт Worker для каждого ядра, настраивает task_processor |
-| [Router](Router) | Вызывает `PushTask()` для отправки задачи на удалённое ядро |
-| [Execution-KvExecutor](Execution-KvExecutor) | Через callback вызывает `PushTask()` для отправки ответа обратно |
-| [Handlers-GrpcHandler](Handlers-GrpcHandler) | Регистрируется через `RegisterGrpcService()` и `AddStartupTask()` |
-| [Core-CoreDispatcher](Core-CoreDispatcher) | Устанавливается как `task_processor` на Core 0 |
+| `main.cpp` | Creates a Worker for each core, configures task_processor |
+| [Router](Router) | Calls `PushTask()` to send a task to a remote core |
+| [Execution-KvExecutor](Execution-KvExecutor) | Calls `PushTask()` through a callback to send the response back |
+| [Handlers-GrpcHandler](Handlers-GrpcHandler) | Registered through `RegisterGrpcService()` and `AddStartupTask()` |
+| [Core-CoreDispatcher](Core-CoreDispatcher) | Set as `task_processor` on Core 0 |
 
-## См. также
+## See also
 
-- [Architecture-Overview](Architecture-Overview) — роль Worker в общей архитектуре
-- [Router](Router) — маршрутизация задач между ядрами через Worker
-- [Core-CoreDispatcher](Core-CoreDispatcher) — обработка задач на Core 0
-- [Build-Deploy](Build-Deploy) — `--privileged` для CPU affinity в Docker
+- [Architecture-Overview](Architecture-Overview) — the role of Worker in the overall architecture
+- [Router](Router) — routing tasks between cores through Worker
+- [Core-CoreDispatcher](Core-CoreDispatcher) — task processing on Core 0
+- [Build-Deploy](Build-Deploy) — `--privileged` for CPU affinity in Docker

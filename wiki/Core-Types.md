@@ -1,33 +1,33 @@
-# Core-Types — Типы данных
+# Core-Types — Data types
 
-## Что это
+## What it is
 
-Файл `src/core/types.h` определяет центральный тип данных для хранения значений во всей системе:
+The file `src/core/types.h` defines the central data type for storing values throughout the system:
 
 ```cpp
 using BinaryValue = std::vector<std::byte>;
 ```
 
-Это единственный тип в файле, но он пронизывает всю архитектуру — от gRPC-протокола до per-core storage engine.
+It is the only type in the file, but it spans the entire architecture — from the gRPC protocol to the per-core storage engine.
 
-## Зачем нужно
+## Why it is needed
 
-Исходно `podb` хранил значения как `std::string`. Это создавало семантическую двусмысленность:
+Originally, `podb` stored values as `std::string`. This created semantic ambiguity:
 
-- `std::string` визуально выглядит как текст, провоцируя `c_str()`, `printf("%s", ...)` и другие текстовые assumptions;
-- значения в KV-движке — это произвольные байтовые последовательности, включая `\0`;
-- логирование бинарного payload как строки ломает терминал и искажает вывод.
+- `std::string` visually looks like text, encouraging `c_str()`, `printf("%s", ...)`, and other text assumptions;
+- values in a KV engine are arbitrary byte sequences, including `\0`;
+- logging a binary payload as a string breaks the terminal and distorts output.
 
-`BinaryValue = std::vector<std::byte>` решает это:
+`BinaryValue = std::vector<std::byte>` solves this:
 
-- **явная бинарная семантика** — тип не выглядит как текст;
-- **contiguous storage** — данные лежат в непрерывном блоке памяти;
-- **стандартный контейнер** — полная поддержка STL (итераторы, `size()`, `data()`);
-- **совместимость с будущим** — легко адаптируется под arena/blob-handle redesign.
+- **explicit binary semantics** — the type does not look like text;
+- **contiguous storage** — data resides in a contiguous memory block;
+- **standard container** — full STL support (iterators, `size()`, `data()`);
+- **future compatibility** — easily adapted to an arena/blob-handle redesign.
 
-## Как работает
+## How it works
 
-### Определение
+### Definition
 
 ```cpp
 // src/core/types.h
@@ -40,17 +40,17 @@ using BinaryValue = std::vector<std::byte>;
 }
 ```
 
-### Инварианты
+### Invariants
 
-1. **BinaryValue is opaque** — никакой код вне протокольного слоя не должен трактовать value как UTF-8 / C-string.
-2. **BinaryValue может содержать любую байтовую последовательность**, включая `0x00`.
-3. **Логирование не должно печатать value как текст** — только размер и опционально hex-preview.
-4. **Маршрутизация ключей остаётся строковой** и не затрагивается.
-5. **Wire-формат использует protobuf `bytes`** для value-полей.
+1. **BinaryValue is opaque** — no code outside the protocol layer should interpret value as UTF-8 / C-string.
+2. **BinaryValue can contain any byte sequence**, including `0x00`.
+3. **Logging must not print value as text** — only its size and optionally a hex-preview.
+4. **Key routing remains string-based** and is unaffected.
+5. **The wire format uses protobuf `bytes`** for value fields.
 
-### Конвертация на границе протокола
+### Conversion at the protocol boundary
 
-Единственное место конвертации между protobuf `bytes` (который в C++ представлен как `std::string`) и `BinaryValue` — обработчик gRPC:
+The only place for conversion between protobuf `bytes` (represented in C++ as `std::string`) and `BinaryValue` is the gRPC handler:
 
 ```cpp
 // src/handlers/proto_convert.h
@@ -58,7 +58,7 @@ inline BinaryValue FromProtoBytes(const std::string& bytes);
 inline std::string ToProtoBytes(const BinaryValue& value);
 ```
 
-## Публичный API
+## Public API
 
 ```cpp
 namespace db {
@@ -66,23 +66,22 @@ namespace db {
 }
 ```
 
-`BinaryValue` — это type alias, у него нет собственных методов сверх стандартного `std::vector<std::byte>`.
+`BinaryValue` is a type alias; it has no methods of its own beyond those of the standard `std::vector<std::byte>`.
 
-## Связи с другими модулями
+## Relationships with other modules
 
-| Модуль | Где используется |
+| Module | Where it is used |
 |--------|-----------------|
-| [Core-Task](Core-Task) | `Task::value` — payload запроса/ответа |
+| [Core-Task](Core-Task) | `Task::value` — request/response payload |
 | [Storage-StorageEngine](Storage-StorageEngine) | `VersionedValue::value`, `Set()`, `Get()`, `MvccGet()` |
-| [Execution-KvExecutor](Execution-KvExecutor) | Передаёт `BinaryValue` между Task и StorageEngine |
-| [Handlers-GrpcHandler](Handlers-GrpcHandler) | Конвертация protobuf `bytes` ↔ `BinaryValue` |
-| [WAL](WAL) | Сериализация в WAL-записи (INTENT record payload) |
-| [Checkpoint](Checkpoint) | Сериализация в snapshot-файлы |
+| [Execution-KvExecutor](Execution-KvExecutor) | Passes `BinaryValue` between Task and StorageEngine |
+| [Handlers-GrpcHandler](Handlers-GrpcHandler) | Conversion of protobuf `bytes` ↔ `BinaryValue` |
+| [WAL](WAL) | Serialization into WAL records (INTENT record payload) |
+| [Checkpoint](Checkpoint) | Serialization into snapshot files |
 
-## См. также
+## See also
 
-- [Core-Task](Core-Task) — внутренний envelope сообщения, где хранится `BinaryValue`
-- [Handlers-GrpcHandler](Handlers-GrpcHandler) — конвертация на границе протокола
-- [Storage-StorageEngine](Storage-StorageEngine) — хранение `BinaryValue` в MVCC-версиях
-- [Design-Binary-Values](Design-Binary-Values) — подробное обоснование выбора типа
-
+- [Core-Task](Core-Task) — the internal message envelope that stores `BinaryValue`
+- [Handlers-GrpcHandler](Handlers-GrpcHandler) — conversion at the protocol boundary
+- [Storage-StorageEngine](Storage-StorageEngine) — storing `BinaryValue` in MVCC versions
+- [Design-Binary-Values](Design-Binary-Values) — detailed rationale for the type choice

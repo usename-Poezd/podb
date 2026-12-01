@@ -1,37 +1,37 @@
 # podb
 
-> Thread-per-core in-memory key-value engine на C++20 с MVCC, 2PC транзакциями, WAL durability и crash recovery.
+> Thread-per-core in-memory key-value engine in C++20 with MVCC, 2PC transactions, WAL durability and crash recovery.
 
-`podb` — key-value движок, где каждое ядро CPU владеет своей партицией данных, а внешний клиент общается с системой по gRPC. Внутри процесса запросы не перекидываются вторым gRPC-вызовом: они превращаются во внутренний `Task`, маршрутизируются по `hash(key) % num_cores`, исполняются на owner core и возвращаются обратно как response task.
+`podb` is a key-value engine where each CPU core owns its data partition, and external clients communicate with the system over gRPC. Within the process, requests are not forwarded through a second gRPC call: they become an internal `Task`, are routed by `hash(key) % num_cores`, execute on the owner core and return as a response task.
 
-Бинарник проекта — `db_engine`. Зависимости: `gRPC`, `Protobuf`, `asio-grpc`, `concurrentqueue`, `Boost`, `jemalloc` (через `vcpkg`).
+The project binary is `db_engine`. Dependencies: `gRPC`, `Protobuf`, `asio-grpc`, `concurrentqueue`, `Boost`, `jemalloc` (via `vcpkg`).
 
-## Возможности
+## Features
 
-- **Нетранзакционные `Get` / `Set`** с hash-based routing между ядрами;
+- **Non-transactional `Get` / `Set`** with hash-based routing between cores;
 - **MVCC (Multi-Version Concurrency Control)** — version chains, snapshot isolation, write intents;
-- **2PC транзакции** — Begin → Execute → Prepare → Commit/Abort через TxCoordinator;
-- **Per-core WAL** — write-ahead log с CRC32c (аппаратное ускорение SSE4.2);
-- **Checkpoint snapshots** — атомарная запись per-core снапшотов (write-tmp-rename-fsync);
-- **Crash recovery** — восстановление из snapshot + WAL replay, разрешение in-doubt транзакций;
-- **Repartitioning** — offline перераспределение данных при смене числа ядер;
-- **MVCC Garbage Collection** — очистка устаревших версий по watermark;
-- **Stale transaction cleanup** — reaper с lease timeout (30с) и stuck detection (10с);
+- **2PC transactions** — Begin → Execute → Prepare → Commit/Abort via TxCoordinator;
+- **Per-core WAL** — write-ahead log with CRC32c (SSE4.2 hardware acceleration);
+- **Checkpoint snapshots** — atomic writes of per-core snapshots (write-tmp-rename-fsync);
+- **Crash recovery** — recovery from snapshot + WAL replay, resolution of in-doubt transactions;
+- **Repartitioning** — offline data redistribution when the core count changes;
+- **MVCC Garbage Collection** — cleanup of obsolete versions by watermark;
+- **Stale transaction cleanup** — reaper with lease timeout (30s) and stuck detection (10s);
 - **Lock-free inter-core transport** — `ConcurrentQueue + eventfd`, drain-on-wake;
-- **CPU affinity** — привязка каждого worker-потока к аппаратному ядру.
+- **CPU affinity** — pinning each worker thread to a hardware core.
 
-## Быстрый старт
+## Quick Start
 
-### 1. Зависимости
+### 1. Dependencies
 
-Проект ожидает `vcpkg`. Если `VCPKG_ROOT` не выставлен, `Makefile` использует `/opt/vcpkg`.
+The project expects `vcpkg`. If `VCPKG_ROOT` is not set, `Makefile` uses `/opt/vcpkg`.
 
-### 2. Сборка и запуск
+### 2. Build and Run
 
 ```bash
-make configure    # CMake + vcpkg, экспорт compile_commands.json
-make build        # Параллельная сборка
-make test         # Запуск GTest-тестов (13 исполняемых)
+make configure    # CMake + vcpkg, export compile_commands.json
+make build        # Parallel build
+make test         # Run GTest tests (13 executables)
 
 ./build/db_engine --cores 4 --port 9906 --data-dir ./data
 ```
@@ -40,19 +40,19 @@ make test         # Запуск GTest-тестов (13 исполняемых)
 
 ```bash
 make docker-build
-make docker-run   # --privileged для CPU affinity
+make docker-run   # --privileged for CPU affinity
 ```
 
-### 4. CLI-аргументы
+### 4. CLI Arguments
 
-| Аргумент | По умолчанию | Описание |
+| Argument | Default | Description |
 |----------|-------------|----------|
-| `--cores` | `min(2, hw_concurrency)` | Количество ядер |
-| `--port` | `9906` | TCP-порт gRPC |
-| `--data-dir` | `./data` | Директория WAL и snapshots |
-| `--repartition-on-recovery` | `false` | Разрешить offline repartitioning |
+| `--cores` | `min(2, hw_concurrency)` | Number of cores |
+| `--port` | `9906` | gRPC TCP port |
+| `--data-dir` | `./data` | WAL and snapshots directory |
+| `--repartition-on-recovery` | `false` | Allow offline repartitioning |
 
-## Архитектура
+## Architecture
 
 ```mermaid
 graph TD
@@ -85,22 +85,22 @@ graph TD
     R1 --> KV1 --> S1 & W1
 ```
 
-### Слои
+### Layers
 
-| Слой | Компонент | Что делает |
+| Layer | Component | Purpose |
 |------|-----------|-----------|
-| Protocol | GrpcHandler | gRPC ↔ Task конвертация |
-| Async | RequestTracker | Корреляция request/response |
-| Dispatch | CoreDispatcher | Маршрутизация по типу задачи |
-| Transaction | TxCoordinator | 2PC координация |
+| Protocol | GrpcHandler | gRPC ↔ Task conversion |
+| Async | RequestTracker | Request/response correlation |
+| Dispatch | CoreDispatcher | Routing by task type |
+| Transaction | TxCoordinator | 2PC coordination |
 | Routing | Router | `hash(key) % num_cores` |
 | Transport | Worker | ConcurrentQueue + eventfd |
-| Execution | KvExecutor | Dispatch по TaskType |
+| Execution | KvExecutor | Dispatch by TaskType |
 | Storage | StorageEngine | Per-core MVCC store |
 | Durability | WAL + Checkpoint | Write-ahead log + snapshots |
 | Recovery | RecoveryManager | Crash recovery + repartitioning |
 
-### Путь запроса
+### Request Flow
 
 ```
 Client → GrpcHandler (Core 0)
@@ -112,18 +112,18 @@ Client → GrpcHandler (Core 0)
   → CoreDispatcher → RequestTracker.Fulfill() → GrpcHandler → Client
 ```
 
-### Путь транзакции (2PC)
+### Transaction Flow (2PC)
 
 ```
 Client → BeginTransaction → TxCoordinator → tx_id + snapshot_ts
 Client → Execute(tx_id, op, key, val) → Router → owner core → StorageEngine
 Client → Commit(tx_id)
-  → PREPARE на все participant cores → ValidatePrepare → YES/NO
-  → Все YES: COMMIT_DECISION → FINALIZE_COMMIT → CommitTransaction
-  → Любой NO: ABORT_DECISION → FINALIZE_ABORT → AbortTransaction
+  → PREPARE on all participant cores → ValidatePrepare → YES/NO
+  → All YES: COMMIT_DECISION → FINALIZE_COMMIT → CommitTransaction
+  → Any NO: ABORT_DECISION → FINALIZE_ABORT → AbortTransaction
 ```
 
-## Структура проекта
+## Project Structure
 
 ```
 podb/
@@ -142,39 +142,39 @@ podb/
 │   ├── checkpoint/            # CheckpointWriter/Reader
 │   └── recovery/              # RecoveryManager
 ├── tests/                     # 13 GTest executables
-├── docs/                      # Wiki-документация по модулям
+├── wiki/                      # Wiki documentation by module
 ├── CMakeLists.txt             # C++20, -O3, vcpkg toolchain
 ├── Makefile                   # configure/build/test/proto/docker
-└── vcpkg.json                 # Зависимости
+└── vcpkg.json                 # Dependencies
 ```
 
-## Инварианты
+## Invariants
 
-1. **Core 0** — единственный ingress (gRPC).
-2. **`reply_to_core`** всегда указывает на Core 0 для внешних RPC.
-3. **Между ядрами нет gRPC hop** — только queue + eventfd.
-4. **Один key принадлежит ровно одному core** (deterministic hash).
-5. **TxCoordinator** работает только на Core 0.
+1. **Core 0** is the sole ingress (gRPC).
+2. **`reply_to_core`** always points to Core 0 for external RPCs.
+3. **No gRPC hop between cores** — only queue + eventfd.
+4. **One key belongs to exactly one core** (deterministic hash).
+5. **TxCoordinator** runs only on Core 0.
 6. **2PC**: prepare all → decision → finalize all.
-7. **WAL пишется до мутации** StorageEngine (write-ahead guarantee).
-8. **Generation-based request ID** предотвращает ABA.
-9. **Core 0 ждёт readiness** всех cores перед стартом gRPC.
+7. **WAL is written before mutating** StorageEngine (write-ahead guarantee).
+8. **Generation-based request ID** prevents ABA.
+9. **Core 0 waits for readiness** of all cores before starting gRPC.
 10. **Graceful shutdown**: SIGINT/SIGTERM → stop workers → join threads.
 
-## Документация
+## Documentation
 
-Полная wiki-документация по каждому модулю с Mermaid-диаграммами: **[docs/Home.md](docs/Home.md)**
+Full wiki documentation for each module with Mermaid diagrams: **[wiki/Home.md](wiki/Home.md)**
 
-Дизайн-решения описаны в wiki: [MVCC и транзакции](docs/Design-MVCC-Transactions.md), [Бинарные значения](docs/Design-Binary-Values.md).
+Design decisions are described in the wiki: [MVCC and transactions](wiki/Design-MVCC-Transactions.md), [Binary values](wiki/Design-Binary-Values.md).
 
-## Тестирование
+## Testing
 
-13 GTest-исполняемых файлов покрывают: MVCC storage, WAL, checkpoint, recovery, repartitioning, 2PC transactions, GC, stale tx cleanup.
+13 GTest executables cover: MVCC storage, WAL, checkpoint, recovery, repartitioning, 2PC transactions, GC, stale tx cleanup.
 
 ```bash
 make test
 ```
 
-## Лицензия
+## License
 
-Проект в стадии разработки.
+The project is under development.

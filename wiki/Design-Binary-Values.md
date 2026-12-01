@@ -1,83 +1,83 @@
-# Design-Binary-Values — Дизайн бинарных значений
+# Design-Binary-Values — Binary value design
 
-> Этот документ фиксирует архитектурные решения по поддержке бинарных значений в `podb` без смены индекса `std::unordered_map`.
+> This document records the architectural decisions for supporting binary values in `podb` without changing the `std::unordered_map` index.
 
-## Итоговый выбор
+## Final choice
 
 ```
-key   = std::string                    (строковый, без изменений)
-value = std::vector<std::byte>         (явный бинарный тип)
-index = std::unordered_map             (пока без изменений)
-wire  = protobuf bytes                 (бинарный wire-формат)
+key   = std::string                    (string-based, unchanged)
+value = std::vector<std::byte>         (explicit binary type)
+index = std::unordered_map             (unchanged for now)
+wire  = protobuf bytes                 (binary wire format)
 ```
 
-## Почему `std::string` для value не подходит
+## Why `std::string` is unsuitable for values
 
-Хотя технически `std::string` может хранить `\0` и произвольные байты, в кодовой базе он создаёт проблемы:
+Although `std::string` can technically store `\0` and arbitrary bytes, it causes problems in the codebase:
 
-### Семантическая проблема
+### Semantic problem
 
-`std::string value` визуально выглядит как текст. Разработчик неизбежно начинает писать:
+`std::string value` looks like text. Developers inevitably start writing:
 
 ```cpp
 value.c_str()
 printf("%s", value.c_str())
 ```
 
-Для бинарного payload это неверная mental model.
+This is the wrong mental model for a binary payload.
 
-### Проблема логов
+### Logging problem
 
-Логирование `value.c_str()` для binary значений:
-- некорректно по смыслу;
-- обрезает вывод на первом `\0`;
-- ломает терминал мусорными байтами.
+Logging `value.c_str()` for binary values:
+- is semantically incorrect;
+- truncates output at the first `\0`;
+- disrupts the terminal with garbage bytes.
 
-### Проблема доменной модели
+### Domain model problem
 
 ```
-"на wire это bytes, внутри это string, но считай что это bytes"
+"it is bytes on the wire and a string internally, but treat it as bytes"
 ```
 
-Скрытое правило вместо явного типа. Нежелательный компромисс.
+A hidden rule instead of an explicit type. An undesirable compromise.
 
-## Почему ключи остаются строковыми
+## Why keys remain strings
 
-Routing строится на `std::hash<std::string>{}(key) % num_cores`. Смена типа ключа потащит за собой:
+Routing is based on `std::hash<std::string>{}(key) % num_cores`. Changing the key type would affect:
 - router hashing semantics;
 - protobuf schema;
-- клиентский API;
-- совместимость.
+- the client API;
+- compatibility.
 
-Задача касается **значений**, а не key space. Минимальный дифф и нулевой архитектурный риск.
+The task concerns **values**, not the key space. A minimal diff and zero architectural risk.
 
-## Выбор типа: `std::vector<std::byte>`
+## Type choice: `std::vector<std::byte>`
 
 ```cpp
 using BinaryValue = std::vector<std::byte>;
 ```
 
-**Плюсы:**
-- бинарная семантика очевидна на уровне типа;
+**Advantages:**
+- binary semantics are obvious at the type level;
 - contiguous storage;
-- стандартный контейнер с полной поддержкой STL;
-- совместим с будущими arena/blob-handle redesign;
-- не требует сложной ownership-системы.
+- a standard container with full STL support;
+- compatible with future arena/blob-handle redesigns;
+- requires no complex ownership system.
 
-### Почему не custom container
+### Why not a custom container
 
-Позже может понадобиться own wrapper, blob handle, arena-backed storage, small-buffer optimization. Но сейчас это преждевременное усложнение. Цель этапа — **типобезопасность**, не перепроектирование хранилища.
+A custom wrapper, blob handle, arena-backed storage, or small-buffer optimization may be needed later. For now, that would be premature complexity. The goal of this stage is **type safety**, not a storage redesign.
 
 ## Protobuf / wire boundary
 
-Protobuf `bytes` в generated C++ всё равно представлен как `std::string` — это **transport detail**, а не доменная модель:
+Protobuf `bytes` is still represented as `std::string` in generated C++ — this is a **transport detail**, not the domain model:
 
 ```
 protobuf/generated layer → std::string (transport)
 domain model → BinaryValue (explicit binary type)
 ```
 
-### Конвертация — только на boundary
+### Conversion — only at the boundary
 
 ```cpp
 // src/handlers/proto_convert.h
@@ -85,15 +85,15 @@ inline BinaryValue FromProtoBytes(const std::string& bytes);
 inline std::string ToProtoBytes(const BinaryValue& value);
 ```
 
-Нельзя размазывать конвертацию по StorageEngine, KvExecutor, Task, Router. Она живёт **только** в GrpcHandler / protocol boundary.
+Conversion must not be scattered across StorageEngine, KvExecutor, Task, and Router. It belongs **only** in GrpcHandler / the protocol boundary.
 
-## Hot-path: минимизация копий
+## Hot path: minimizing copies
 
 ### Write path
 
 ```
 protobuf request bytes
-  → GrpcHandler: конвертация один раз → BinaryValue
+  → GrpcHandler: convert once → BinaryValue
   → move into Task
   → move into StorageEngine
 ```
@@ -103,40 +103,40 @@ protobuf request bytes
 ```
 StorageEngine returns BinaryValue
   → move into response Task
-  → GrpcHandler: serialize один раз → protobuf bytes
+  → GrpcHandler: serialize once → protobuf bytes
 ```
 
-Фокус: **minimize copies, not obsess over container name.** Главные риски — лишние временные объекты и повторные конвертации, а не сам тип контейнера.
+Focus: **minimize copies, not obsess over the container name.** The main risks are unnecessary temporary objects and repeated conversions, not the container type itself.
 
-## Правила логирования
+## Logging rules
 
-Для binary values:
-- логировать **размер**, не содержимое;
-- опционально: hex preview первых N байт;
-- **никогда** не печатать raw string.
+For binary values:
+- log the **size**, not the contents;
+- optionally: a hex preview of the first N bytes;
+- **never** print a raw string.
 
 ```
 SET key="blob:1" size=128
 GET key="blob:1" found=yes size=128
 ```
 
-## Инварианты
+## Invariants
 
-1. **BinaryValue is opaque** — никакой код вне протокольного слоя не трактует value как UTF-8 / C-string;
-2. **BinaryValue may contain any byte sequence**, включая `0x00`;
+1. **BinaryValue is opaque** — no code outside the protocol layer interprets a value as UTF-8 / a C-string;
+2. **BinaryValue may contain any byte sequence**, including `0x00`;
 3. **Logging must not print value as text** by default;
 4. **Key routing remains string-based** and unchanged;
 5. **Wire format uses protobuf `bytes`** for value fields.
 
-## Почему `std::unordered_map` остаётся
+## Why `std::unordered_map` stays
 
-Текущая задача — явно поддержать binary values, не перепроектируя storage engine:
-- текущая простота кода;
-- минимальный diff;
-- понятное поведение Get/Set;
-- нет необходимости сейчас проектировать arena/blob-handle/index redesign.
+The current task is to explicitly support binary values without redesigning the storage engine:
+- retain the current code simplicity;
+- a minimal diff;
+- clear Get/Set behavior;
+- no need to design an arena/blob-handle/index redesign now.
 
-### Чего осознанно не делаем
+### What we deliberately do not implement
 
 - flat hash map;
 - custom allocator for long-lived blobs;
@@ -145,27 +145,27 @@ GET key="blob:1" found=yes size=128
 - zero-copy binary handles;
 - small-vector / rope / chunked value storage.
 
-Всё это — другой этап оптимизационной эволюции.
+All of this belongs to a different stage of optimization.
 
-## Ограничения подхода
+## Limitations of the approach
 
-### Что даёт
-- типовая чистота;
-- явная бинарная семантика;
-- минимальный архитектурный риск;
-- хорошая совместимость с текущим кодом.
+### What it provides
+- clean typing;
+- explicit binary semantics;
+- minimal architectural risk;
+- good compatibility with the current code.
 
-### Что не решает
+### What it does not solve
 - zero-alloc hot path;
 - arena-backed storage;
 - cheap MVCC version sharing;
-- минимизация аллокаций под большие blobs.
+- minimizing allocations for large blobs.
 
-Это **корректный и чистый baseline**, а не финальная high-performance blob architecture.
+This is a **correct and clean baseline**, not the final high-performance blob architecture.
 
-## Совместимость с MVCC / WAL
+## Compatibility with MVCC / WAL
 
-Выбранный тип совместим с транзакционной моделью:
+The chosen type is compatible with the transaction model:
 
 ```cpp
 struct VersionedValue {
@@ -177,28 +177,28 @@ struct VersionedValue {
 };
 ```
 
-WAL сериализует binary payload как raw bytes + length. Checkpoint serialization проектировалась под arbitrary bytes с самого начала.
+WAL serializes binary payloads as raw bytes + length. Checkpoint serialization was designed for arbitrary bytes from the start.
 
-## Риски и митигации
+## Risks and mitigations
 
-| Риск | Митигация |
+| Risk | Mitigation |
 |------|-----------|
-| Больше аллокаций, чем со string (нет SSO) | Осознанная цена за явную модель; оптимизировать позже по profiling |
-| Конвертации размажутся по коду | Держать конвертацию строго в protocol boundary helpers |
-| Потеря observability без логов payload | Логировать размер и controlled hex preview |
+| More allocations than with string (no SSO) | A deliberate cost for an explicit model; optimize later based on profiling |
+| Conversions scattered across the code | Keep conversion strictly in protocol boundary helpers |
+| Loss of observability without payload logs | Log size and a controlled hex preview |
 
-## Итоговая формула
+## Final formula
 
 ```
-Было:    unordered_map<string, string>  — text-biased
-Сейчас:  unordered_map<string, BinaryValue>  — binary-first
-Будущее: flat index + blob handles + arena — production-grade
+Before: unordered_map<string, string>  — text-biased
+Now:    unordered_map<string, BinaryValue>  — binary-first
+Future: flat index + blob handles + arena — production-grade
 
-Принцип: correct binary semantics first, performance redesign later if needed
+Principle: correct binary semantics first, performance redesign later if needed
 ```
 
-## См. также
+## See also
 
-- [Core-Types](Core-Types) — определение `BinaryValue`
-- [Handlers-GrpcHandler](Handlers-GrpcHandler) — протокольная граница (конвертация)
-- [Storage-StorageEngine](Storage-StorageEngine) — хранение `BinaryValue` в MVCC-версиях
+- [Core-Types](Core-Types) — `BinaryValue` definition
+- [Handlers-GrpcHandler](Handlers-GrpcHandler) — protocol boundary (conversion)
+- [Storage-StorageEngine](Storage-StorageEngine) — storing `BinaryValue` in MVCC versions

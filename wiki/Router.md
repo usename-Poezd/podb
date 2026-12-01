@@ -1,60 +1,60 @@
-# Router — Маршрутизация по ключам
+# Router — Key-based routing
 
-## Что это
+## What it is
 
-`Router` (`src/router/router.h`, `src/router/router.cpp`) — слой принятия решения о владении ключом. Определяет, на каком ядре должна выполняться операция, и доставляет задачу туда.
+`Router` (`src/router/router.h`, `src/router/router.cpp`) is the key ownership decision layer. It determines which core should execute an operation and delivers the task there.
 
-## Зачем нужно
+## Why it is needed
 
-В thread-per-core модели каждый ключ принадлежит ровно одному ядру:
+In the thread-per-core model, each key belongs to exactly one core:
 
 ```
 owner = std::hash<std::string>{}(key) % num_cores
 ```
 
-Router нужен отдельно от Executor и Transport, чтобы:
-- логика владения ключом была простой и детерминированной;
-- routing не смешивался с execution;
-- все ядра независимо вычисляли одно и то же правило без координации.
+Router is separate from Executor and Transport so that:
+- key ownership logic is simple and deterministic;
+- routing is not mixed with execution;
+- all cores independently compute the same rule without coordination.
 
-## Как работает
+## How it works
 
-### Алгоритм маршрутизации
+### Routing algorithm
 
 ```mermaid
 flowchart TD
-    START["RouteTask(task)"] --> TYPE{"Тип задачи?"}
-    TYPE -->|GC_REQUEST| LOCAL["Выполнить локально<br/>(GC всегда per-core)"]
-    TYPE -->|TX_FINALIZE / TX_PREPARE| LOCAL_DIRECT["Выполнить локально<br/>(direct-to-core)"]
+    START["RouteTask(task)"] --> TYPE{"Task type?"}
+    TYPE -->|GC_REQUEST| LOCAL["Execute locally<br/>(GC is always per-core)"]
+    TYPE -->|TX_FINALIZE / TX_PREPARE| LOCAL_DIRECT["Execute locally<br/>(direct-to-core)"]
     TYPE -->|"GET/SET/TX_EXECUTE"| HASH["target = hash(key) % num_cores"]
     HASH --> COMPARE{"target ==<br/>local_core_id?"}
-    COMPARE -->|Да| EXEC_LOCAL["local_execute_(task)<br/>→ KvExecutor::Execute()"]
-    COMPARE -->|Нет| PUSH_REMOTE["workers_[target]->PushTask(task)<br/>→ transport через eventfd"]
+    COMPARE -->|Yes| EXEC_LOCAL["local_execute_(task)<br/>→ KvExecutor::Execute()"]
+    COMPARE -->|No| PUSH_REMOTE["workers_[target]->PushTask(task)<br/>→ transport through eventfd"]
 ```
 
-### Специальные случаи
+### Special cases
 
-| Тип задачи | Поведение | Причина |
+| Task type | Behavior | Reason |
 |------------|-----------|---------|
-| `GC_REQUEST` | Всегда локально | GC — per-core операция |
-| `TX_PREPARE_REQUEST` | Всегда локально | Отправляется напрямую на participant core |
-| `TX_FINALIZE_COMMIT/ABORT_REQUEST` | Всегда локально | Отправляется напрямую на participant core |
-| `GET/SET_REQUEST` | По hash(key) | Стандартная маршрутизация |
-| `TX_EXECUTE_GET/SET_REQUEST` | По hash(key) | Стандартная маршрутизация |
+| `GC_REQUEST` | Always local | GC is a per-core operation |
+| `TX_PREPARE_REQUEST` | Always local | Sent directly to the participant core |
+| `TX_FINALIZE_COMMIT/ABORT_REQUEST` | Always local | Sent directly to the participant core |
+| `GET/SET_REQUEST` | By hash(key) | Standard routing |
+| `TX_EXECUTE_GET/SET_REQUEST` | By hash(key) | Standard routing |
 
-### SendToCore — прямая адресация
+### SendToCore — direct addressing
 
 ```cpp
 void SendToCore(int target_core, Task task);
 ```
 
-Используется `TxCoordinator` для отправки `TX_PREPARE` и `TX_FINALIZE` на конкретные participant cores, минуя key-based routing.
+Used by `TxCoordinator` to send `TX_PREPARE` and `TX_FINALIZE` to specific participant cores, bypassing key-based routing.
 
-`RouteTask`/`SendToCore` логируют каждую маршрутизацию (`ROUT ... → Core N`, `SEND local FIN tx=...`) через
-`PODB_VLOG(...)` (`src/core/verbose_log.h`) — выключено по умолчанию, включается флагом `--verbose` у `db_engine`
-(см. [Build-Deploy § Логирование](Build-Deploy#логирование-verbose)).
+`RouteTask`/`SendToCore` log each routing action (`ROUT ... → Core N`, `SEND local FIN tx=...`) through
+`PODB_VLOG(...)` (`src/core/verbose_log.h`) — disabled by default, enabled by the `--verbose` flag of `db_engine`
+(see [Build-Deploy § Logging](Build-Deploy#logging---verbose)).
 
-## Публичный API
+## Public API
 
 ```cpp
 class Router {
@@ -62,41 +62,41 @@ public:
     Router(int local_core_id,
            std::vector<Worker*> all_workers,
            std::function<void(Task)> local_execute);
-    // local_core_id: ID текущего ядра
-    // all_workers: указатели на все Worker'ы (по индексу = core_id)
-    // local_execute: callback для локального выполнения (KvExecutor::Execute)
+    // local_core_id: ID of the current core
+    // all_workers: pointers to all Workers (by index = core_id)
+    // local_execute: callback for local execution (KvExecutor::Execute)
 
     [[nodiscard]] int RouteKey(const std::string& key) const noexcept;
-    // Возвращает owner core: hash(key) % num_cores
+    // Returns the owner core: hash(key) % num_cores
 
     void RouteTask(Task task);
-    // Маршрутизирует задачу: локально или на удалённое ядро.
+    // Routes the task: locally or to a remote core.
 
     void SendToCore(int target_core, Task task);
-    // Отправляет задачу на конкретное ядро (для 2PC finalize/prepare).
+    // Sends the task to a specific core (for 2PC finalize/prepare).
 };
 ```
 
-### Инварианты маршрутизации
+### Routing invariants
 
-1. **Детерминизм**: один и тот же ключ всегда маршрутизируется на одно ядро;
-2. **Равномерность**: `std::hash` распределяет ключи равномерно;
-3. **Независимость**: все ядра вычисляют ownership независимо, без координации;
-4. **Неизменность**: правило маршрутизации не меняется во время работы;
-5. **Единственный владелец**: каждый ключ принадлежит ровно одному ядру.
+1. **Determinism**: the same key is always routed to the same core;
+2. **Uniformity**: `std::hash` distributes keys uniformly;
+3. **Independence**: all cores compute ownership independently, without coordination;
+4. **Immutability**: the routing rule does not change during operation;
+5. **Single owner**: each key belongs to exactly one core.
 
-## Связи с другими модулями
+## Relationships with other modules
 
-| Модуль | Взаимодействие |
+| Module | Interaction |
 |--------|---------------|
-| [Core-CoreDispatcher](Core-CoreDispatcher) | Вызывает `RouteTask()` для request задач на Core 0 |
-| [Core-Worker](Core-Worker) | `PushTask()` для отправки на удалённое ядро; task_processor = `RouteTask()` на worker cores |
-| [Execution-KvExecutor](Execution-KvExecutor) | `local_execute` callback выполняет задачу через KvExecutor |
-| [Transaction-TxCoordinator](Transaction-TxCoordinator) | Вызывает `RouteTask()` для TX_EXECUTE, `SendToCore()` для PREPARE/FINALIZE |
+| [Core-CoreDispatcher](Core-CoreDispatcher) | Calls `RouteTask()` for request tasks on Core 0 |
+| [Core-Worker](Core-Worker) | `PushTask()` to send to a remote core; task_processor = `RouteTask()` on worker cores |
+| [Execution-KvExecutor](Execution-KvExecutor) | The `local_execute` callback executes the task through KvExecutor |
+| [Transaction-TxCoordinator](Transaction-TxCoordinator) | Calls `RouteTask()` for TX_EXECUTE, `SendToCore()` for PREPARE/FINALIZE |
 
-## См. также
+## See also
 
-- [Core-Worker](Core-Worker) — transport между ядрами (ConcurrentQueue + eventfd)
-- [Execution-KvExecutor](Execution-KvExecutor) — локальное выполнение задачи на owner core
-- [Request-Flow](Request-Flow) — полный путь запроса через Router
-- [Recovery](Recovery) — repartitioning при изменении `num_cores`
+- [Core-Worker](Core-Worker) — transport between cores (ConcurrentQueue + eventfd)
+- [Execution-KvExecutor](Execution-KvExecutor) — local task execution on the owner core
+- [Request-Flow](Request-Flow) — the full request path through Router
+- [Recovery](Recovery) — repartitioning when `num_cores` changes

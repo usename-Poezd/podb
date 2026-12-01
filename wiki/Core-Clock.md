@@ -1,44 +1,44 @@
-# Core-Clock — Абстракция времени
+# Core-Clock — Time abstraction
 
-## Что это
+## What it is
 
-Файл `src/core/clock.h` определяет абстрактный интерфейс для получения текущего времени с двумя реализациями:
+The file `src/core/clock.h` defines an abstract interface for obtaining the current time, with two implementations:
 
-- **`SteadyClock`** — production-реализация на основе `std::chrono::steady_clock`;
-- **`ManualClock`** — тестовая реализация с ручным управлением временем.
+- **`SteadyClock`** — a production implementation based on `std::chrono::steady_clock`;
+- **`ManualClock`** — a test implementation with manual time control.
 
-## Зачем нужно
+## Why it is needed
 
-Транзакционный координатор (`TxCoordinator`) зависит от времени для:
+The transaction coordinator (`TxCoordinator`) depends on time for:
 
-- назначения `snapshot_ts` и `commit_ts`;
-- отслеживания `lease_timeout` (30с) и `stuck_timeout` (10с);
-- определения момента `last_heartbeat_time`;
-- purge терминальных транзакций (60с).
+- assigning `snapshot_ts` and `commit_ts`;
+- tracking `lease_timeout` (30s) and `stuck_timeout` (10s);
+- determining `last_heartbeat_time`;
+- purging terminal transactions (60s).
 
-Без абстракции времени тесты были бы недетерминированными — зависели бы от реального хода часов. `Clock` позволяет инжектировать `ManualClock` в тестах и точно контролировать временные переходы.
+Without a time abstraction, tests would be nondeterministic — dependent on real clock progression. `Clock` allows injecting `ManualClock` in tests and precisely controlling time transitions.
 
-### Почему `steady_clock`, а не `system_clock`
+### Why `steady_clock` rather than `system_clock`
 
-`steady_clock` — монотонные часы, которые:
+`steady_clock` is a monotonic clock that:
 
-- **не прыгают назад** при синхронизации NTP;
-- **не зависят от системных настроек** (изменение timezone, ручная коррекция);
-- гарантируют, что `Now()` всегда возвращает значение ≥ предыдущего.
+- **does not jump backward** during NTP synchronization;
+- **does not depend on system settings** (timezone changes, manual adjustments);
+- guarantees that `Now()` always returns a value ≥ the previous one.
 
-Для внутренних таймаутов и lease-логики это критично.
+This is critical for internal timeouts and lease logic.
 
-## Как работает
+## How it works
 
-### Иерархия классов
+### Class hierarchy
 
 ```
 Clock (abstract)
 ├── SteadyClock   — production: steady_clock::now()
-└── ManualClock   — tests: ручное управление
+└── ManualClock   — tests: manual control
 ```
 
-### Паттерн dependency injection
+### Dependency injection pattern
 
 ```cpp
 // Production (main.cpp)
@@ -48,13 +48,13 @@ TxCoordinator coordinator(router, resume_fn, wal, &clock);
 // Tests
 ManualClock clock;
 TxCoordinator coordinator(router, resume_fn, nullptr, &clock);
-clock.Advance(std::chrono::seconds(31));  // симулируем протухание lease
-coordinator.ReapStaleTransactions();       // транзакция будет aborted
+clock.Advance(std::chrono::seconds(31));  // simulate lease expiration
+coordinator.ReapStaleTransactions();       // the transaction will be aborted
 ```
 
-## Публичный API
+## Public API
 
-### Базовый класс `Clock`
+### Base class `Clock`
 
 ```cpp
 class Clock {
@@ -67,44 +67,44 @@ public:
 };
 ```
 
-### `SteadyClock` — production-реализация
+### `SteadyClock` — production implementation
 
 ```cpp
 class SteadyClock : public Clock {
 public:
     TimePoint Now() const override;
-    // Возвращает std::chrono::steady_clock::now()
+    // Returns std::chrono::steady_clock::now()
 };
 ```
 
-### `ManualClock` — тестовая реализация
+### `ManualClock` — test implementation
 
 ```cpp
 class ManualClock : public Clock {
 public:
     TimePoint Now() const override;
-    // Возвращает внутреннее значение now_
+    // Returns the internal value now_
 
     void Advance(Duration d);
-    // Сдвигает now_ вперёд на d
+    // Advances now_ by d
 
     void SetNow(TimePoint tp);
-    // Устанавливает now_ в конкретную точку
+    // Sets now_ to a specific point
 
 private:
     TimePoint now_{std::chrono::steady_clock::now()};
-    // Инициализируется реальным временем при создании
+    // Initialized to the real time upon creation
 };
 ```
 
-## Связи с другими модулями
+## Relationships with other modules
 
-| Модуль | Как используется |
+| Module | How it is used |
 |--------|-----------------|
-| [Transaction-TxCoordinator](Transaction-TxCoordinator) | Получает `Clock*` в конструкторе для `snapshot_ts`, lease tracking, reaper |
-| Tests (`tx_coordinator_test.cpp`, `tx_reaper_test.cpp`) | Инжектируют `ManualClock` для детерминированного тестирования таймаутов |
+| [Transaction-TxCoordinator](Transaction-TxCoordinator) | Receives `Clock*` in the constructor for `snapshot_ts`, lease tracking, reaper |
+| Tests (`tx_coordinator_test.cpp`, `tx_reaper_test.cpp`) | Inject `ManualClock` for deterministic timeout testing |
 
-## См. также
+## See also
 
-- [Transaction-TxCoordinator](Transaction-TxCoordinator) — основной потребитель `Clock`
-- [Core-Task](Core-Task) — поля `snapshot_ts`, `commit_ts`, значения которых определяются через `Clock`
+- [Transaction-TxCoordinator](Transaction-TxCoordinator) — the main consumer of `Clock`
+- [Core-Task](Core-Task) — the `snapshot_ts`, `commit_ts` fields whose values are determined through `Clock`

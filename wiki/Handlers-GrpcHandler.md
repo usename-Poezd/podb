@@ -1,21 +1,21 @@
-# Handlers-GrpcHandler — Обработчик gRPC
+# Handlers-GrpcHandler — gRPC handler
 
-## Что это
+## What it is
 
-`GrpcHandler` (`src/handlers/grpc_handler.h`) — входная точка внешнего протокола. Переводит gRPC-вызовы во внутреннюю модель `Task` и обратно, используя coroutine-based async модель.
+`GrpcHandler` (`src/handlers/grpc_handler.h`) is the external protocol entry point. It translates gRPC calls into the internal `Task` model and back, using a coroutine-based async model.
 
-`ProtoConvert` (`src/handlers/proto_convert.h`) — inline-конвертеры между protobuf `bytes` и `BinaryValue`.
+`ProtoConvert` (`src/handlers/proto_convert.h`) provides inline converters between protobuf `bytes` and `BinaryValue`.
 
-## Зачем нужно
+## Why it is needed
 
-gRPC-специфика (protobuf сообщения, completion queues, async streams) не должна протекать в routing, storage и межъядерный transport. `GrpcHandler` изолирует весь протокольный слой в одном месте:
+gRPC specifics (protobuf messages, completion queues, async streams) should not leak into routing, storage, and inter-core transport. `GrpcHandler` isolates the entire protocol layer in one place:
 
-- принимает 7 типов RPC;
-- собирает `Task` из protobuf;
-- ждёт ответ через coroutine;
-- конвертирует response обратно в protobuf.
+- accepts 7 RPC types;
+- constructs a `Task` from protobuf;
+- waits for a response through a coroutine;
+- converts the response back to protobuf.
 
-## Как работает
+## How it works
 
 ### Coroutine lifecycle
 
@@ -28,25 +28,25 @@ sequenceDiagram
     participant OC as Owner Core
 
     C->>GH: gRPC Get/Set/Execute/...
-    GH->>GH: Создать request Task
+    GH->>GH: Create request Task
     GH->>RT: AllocSlot() → request_id
     GH->>RT: SetCompletion(index, handler)
     GH->>CD: dispatch_fn_(task)
     Note over GH: co_await — coroutine suspended
 
-    CD->>OC: Маршрутизация → выполнение
+    CD->>OC: Routing → execution
     OC-->>CD: Response task
     CD->>GH: ResumeCoroutine(request_id, response)
     GH->>RT: Fulfill(request_id, response)
     Note over GH: Completion handler → coroutine resumed
 
-    GH->>GH: Конвертация response → protobuf
+    GH->>GH: Convert response → protobuf
     GH-->>C: rpc.finish(response)
 ```
 
-### Паттерн `async_initiate`
+### The `async_initiate` pattern
 
-Ключевой механизм — мост между callback-based `RequestTracker` и coroutine-based `awaitable`:
+The key mechanism is a bridge between callback-based `RequestTracker` and coroutine-based `awaitable`:
 
 ```cpp
 boost::asio::awaitable<Task> WaitForResponse(Task task) {
@@ -68,13 +68,13 @@ boost::asio::awaitable<Task> WaitForResponse(Task task) {
 }
 ```
 
-1. `async_initiate` создаёт completion handler;
-2. Handler оборачивается в `shared_ptr` для продления lifetime;
-3. Выделяется `request_id`, задача отправляется через `dispatch_fn_`;
-4. Coroutine приостанавливается на `co_await`;
-5. Когда ответ приходит → `Fulfill()` → handler вызван → coroutine возобновляется.
+1. `async_initiate` creates a completion handler;
+2. The handler is wrapped in `shared_ptr` to extend its lifetime;
+3. A `request_id` is allocated, the task is sent through `dispatch_fn_`;
+4. The coroutine is suspended at `co_await`;
+5. When the response arrives → `Fulfill()` → handler called → coroutine resumes.
 
-### 7 RPC-обработчиков
+### 7 RPC handlers
 
 | RPC | Handler | Task Type |
 |-----|---------|-----------|
@@ -86,64 +86,64 @@ boost::asio::awaitable<Task> WaitForResponse(Task task) {
 | `Rollback` | `HandleRollback` | `TX_ROLLBACK_REQUEST` → `TX_ROLLBACK_RESPONSE` |
 | `Heartbeat` | `HandleHeartbeat` | `TX_HEARTBEAT_REQUEST` → `TX_HEARTBEAT_RESPONSE` |
 
-Все обработчики регистрируются через `agrpc::register_awaitable_rpc_handler` с `boost::asio::detached`.
+All handlers are registered through `agrpc::register_awaitable_rpc_handler` with `boost::asio::detached`.
 
-Каждый обработчик логирует запрос/ответ (`>>> GET "key"`, `<<< SET ok=yes`, ...) через `PODB_VLOG(...)`
-(`src/core/verbose_log.h`) — по умолчанию выключено, включается флагом `--verbose` у `db_engine`. Это не бесплатная
-отладочная печать: `perf`-профилирование показало, что безусловный `printf` на каждый RPC отъедал ~3% CPU
-ingress-потока (Core 0), отсюда и рантайм-гейтинг вместо простого удаления — трейсинг иногда нужен, но не должен
-стоить всем остальным throughput. Подробнее — [Build-Deploy § Логирование](Build-Deploy#логирование-verbose).
+Each handler logs the request/response (`>>> GET "key"`, `<<< SET ok=yes`, ...) through `PODB_VLOG(...)`
+(`src/core/verbose_log.h`) — disabled by default, enabled by the `--verbose` flag of `db_engine`. This is not free
+debug printing: `perf` profiling showed that unconditional `printf` on every RPC consumed ~3% CPU
+of the ingress thread (Core 0), hence runtime gating rather than simple removal — tracing is sometimes needed, but should not
+cost everyone else throughput. For details, see [Build-Deploy § Logging](Build-Deploy#logging---verbose).
 
-### ProtoConvert — граница протокола
+### ProtoConvert — protocol boundary
 
 ```cpp
 inline BinaryValue FromProtoBytes(const std::string& bytes);
-// Reinterpret protobuf string как BinaryValue
-// Используется на входе: req.value() → BinaryValue
+// Reinterpret protobuf string as BinaryValue
+// Used on input: req.value() → BinaryValue
 
 inline std::string ToProtoBytes(const BinaryValue& value);
-// Reinterpret BinaryValue как protobuf string
-// Используется на выходе: response.value → set_value()
+// Reinterpret BinaryValue as protobuf string
+// Used on output: response.value → set_value()
 ```
 
-Конвертация происходит **только** в `GrpcHandler` — ни `StorageEngine`, ни `KvExecutor`, ни `Router` не знают о protobuf.
+Conversion happens **only** in `GrpcHandler` — neither `StorageEngine`, `KvExecutor`, nor `Router` knows about protobuf.
 
-## Публичный API
+## Public API
 
 ```cpp
 class GrpcHandler {
 public:
     GrpcHandler(int core_id, std::function<void(Task)> dispatch_fn);
-    // core_id: всегда 0 (ingress core)
-    // dispatch_fn: callback для отправки Task в CoreDispatcher
+    // core_id: always 0 (ingress core)
+    // dispatch_fn: callback for sending Task to CoreDispatcher
 
     db::Database::AsyncService& GetService();
-    // Возвращает gRPC AsyncService для регистрации на сервере
+    // Returns the gRPC AsyncService for registration on the server
 
     void RegisterHandlers(agrpc::GrpcContext& grpc_ctx);
-    // Регистрирует все 7 RPC-обработчиков
+    // Registers all 7 RPC handlers
 
     void ResumeCoroutine(uint64_t request_id, Task response);
-    // Вызывается CoreDispatcher при получении response task
-    // Делегирует в tracker_.Fulfill()
+    // Called by CoreDispatcher when a response task arrives
+    // Delegates to tracker_.Fulfill()
 
 private:
-    RequestTracker tracker_;  // 65536 слотов
+    RequestTracker tracker_;  // 65536 slots
 };
 ```
 
-## Связи с другими модулями
+## Relationships with other modules
 
-| Модуль | Взаимодействие |
+| Module | Interaction |
 |--------|---------------|
-| [Async-RequestTracker](Async-RequestTracker) | Владеет `RequestTracker` для корреляции request/response |
-| [Core-CoreDispatcher](Core-CoreDispatcher) | Вызывает `ResumeCoroutine()` при получении response |
-| [Core-Worker](Core-Worker) | Регистрируется через `RegisterGrpcService()`, handlers через `AddStartupTask()` |
-| [Core-Types](Core-Types) | `FromProtoBytes`/`ToProtoBytes` конвертируют в `BinaryValue` |
+| [Async-RequestTracker](Async-RequestTracker) | Owns `RequestTracker` for request/response correlation |
+| [Core-CoreDispatcher](Core-CoreDispatcher) | Calls `ResumeCoroutine()` when a response arrives |
+| [Core-Worker](Core-Worker) | Registered through `RegisterGrpcService()`, handlers through `AddStartupTask()` |
+| [Core-Types](Core-Types) | `FromProtoBytes`/`ToProtoBytes` convert to `BinaryValue` |
 
-## См. также
+## See also
 
-- [gRPC-API](gRPC-API) — полный справочник по API (все RPC и сообщения)
-- [Async-RequestTracker](Async-RequestTracker) — корреляция request/response
-- [Core-CoreDispatcher](Core-CoreDispatcher) — маршрутизация ответов к GrpcHandler
-- [Request-Flow](Request-Flow) — полный путь запроса через GrpcHandler
+- [gRPC-API](gRPC-API) — complete API reference (all RPCs and messages)
+- [Async-RequestTracker](Async-RequestTracker) — request/response correlation
+- [Core-CoreDispatcher](Core-CoreDispatcher) — routing responses to GrpcHandler
+- [Request-Flow](Request-Flow) — the full request path through GrpcHandler

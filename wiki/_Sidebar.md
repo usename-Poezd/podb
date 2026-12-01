@@ -2,10 +2,10 @@
 
 ---
 
-**Архитектура**
-- [Обзор](Architecture-Overview)
-- [Путь запроса](Request-Flow)
-- [Путь транзакции](Transaction-Flow)
+**Architecture**
+- [Overview](Architecture-Overview)
+- [Request flow](Request-Flow)
+- [Transaction flow](Transaction-Flow)
 
 **Core**
 - [Task](Core-Task)
@@ -15,16 +15,16 @@
 - [Clock](Core-Clock)
 - [Types](Core-Types)
 
-**Данные и выполнение**
+**Data and Execution**
 - [StorageEngine](Storage-StorageEngine)
 - [KvExecutor](Execution-KvExecutor)
 - [Router](Router)
 
-**Протокол и async**
+**Protocol and Async**
 - [GrpcHandler](Handlers-GrpcHandler)
 - [RequestTracker](Async-RequestTracker)
 
-**Транзакции**
+**Transactions**
 - [TxCoordinator](Transaction-TxCoordinator)
 
 **Durability**
@@ -32,10 +32,10 @@
 - [Checkpoint](Checkpoint)
 - [Recovery](Recovery)
 
-**Справочники**
+**References**
 - [gRPC API](gRPC-API)
-- [Сборка и запуск](Build-Deploy)
+- [Build and run](Build-Deploy)
 
-**Дизайн-решения**
-- [MVCC и транзакции](Design-MVCC-Transactions)
-- [Бинарные значения](Design-Binary-Values)
+**Design Decisions**
+- [MVCC and transactions](Design-MVCC-Transactions)
+- [Binary values](Design-Binary-Values)

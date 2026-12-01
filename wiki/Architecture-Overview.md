@@ -1,10 +1,10 @@
-# Architecture-Overview — Обзор архитектуры
+# Architecture-Overview — Architecture Overview
 
-## Что это
+## What It Is
 
-`podb` — in-memory key-value движок на C++20 с thread-per-core моделью, MVCC, 2PC транзакциями, WAL durability и crash recovery.
+`podb` is an in-memory key-value engine in C++20 with a thread-per-core model, MVCC, 2PC transactions, WAL durability and crash recovery.
 
-## Высокоуровневая архитектура
+## High-Level Architecture
 
 ```mermaid
 graph TD
@@ -58,30 +58,30 @@ graph TD
     KVN --> WN
 ```
 
-## Слои архитектуры
+## Architecture Layers
 
-| # | Слой | Компонент | Что делает |
+| # | Layer | Component | Purpose |
 |---|------|-----------|-----------|
-| 1 | **Protocol** | [GrpcHandler](Handlers-GrpcHandler) | gRPC ↔ Task конвертация |
-| 2 | **Async coordination** | [RequestTracker](Async-RequestTracker) | Корреляция request/response |
-| 3 | **Dispatch** | [CoreDispatcher](Core-CoreDispatcher) | Маршрутизация по типу задачи |
-| 4 | **Transaction** | [TxCoordinator](Transaction-TxCoordinator) | 2PC координация |
+| 1 | **Protocol** | [GrpcHandler](Handlers-GrpcHandler) | gRPC ↔ Task conversion |
+| 2 | **Async coordination** | [RequestTracker](Async-RequestTracker) | Request/response correlation |
+| 3 | **Dispatch** | [CoreDispatcher](Core-CoreDispatcher) | Routing by task type |
+| 4 | **Transaction** | [TxCoordinator](Transaction-TxCoordinator) | 2PC coordination |
 | 5 | **Routing** | [Router](Router) | hash(key) % num_cores |
 | 6 | **Transport** | [Worker](Core-Worker) | ConcurrentQueue + eventfd |
-| 7 | **Execution** | [KvExecutor](Execution-KvExecutor) | Dispatch по TaskType |
+| 7 | **Execution** | [KvExecutor](Execution-KvExecutor) | Dispatch by TaskType |
 | 8 | **Storage** | [StorageEngine](Storage-StorageEngine) | Per-core MVCC store |
 | 9 | **Durability** | [WAL](WAL), [Checkpoint](Checkpoint) | Write-ahead log + snapshots |
 | 10 | **Recovery** | [RecoveryManager](Recovery) | Crash recovery + repartitioning |
 
-## Ключевые принципы
+## Key Principles
 
 ### Thread-per-core
 
-Каждое ядро CPU — отдельный поток со своим event loop, storage engine, WAL и executor. Нет shared mutable state между ядрами. Единственная точка коммуникации — lock-free очереди.
+Each CPU core is a separate thread with its own event loop, storage engine, WAL and executor. There is no shared mutable state between cores. Lock-free queues are the only communication point.
 
-### Единственный ingress
+### Sole Ingress
 
-Core 0 — единственная точка приёма внешних gRPC-запросов. Worker cores (1..N) обслуживают только внутренние задачи.
+Core 0 is the sole entry point for external gRPC requests. Worker cores (1..N) handle only internal tasks.
 
 ### Hash-based key ownership
 
@@ -89,28 +89,28 @@ Core 0 — единственная точка приёма внешних gRPC-
 owner = std::hash<std::string>{}(key) % num_cores
 ```
 
-Детерминированное правило: все ядра вычисляют одного и того же владельца без координации.
+A deterministic rule: all cores compute the same owner without coordination.
 
-### Task — единый envelope
+### Task — Unified Envelope
 
-Все сообщения между слоями — это [Task](Core-Task) с 22 типами операций. Единый формат упрощает routing, transport и dispatch.
+All messages between layers are [Task](Core-Task) instances with 22 operation types. A unified format simplifies routing, transport and dispatch.
 
-## Runtime инварианты
+## Runtime Invariants
 
-1. Core 0 — единственный ingress. Только он принимает gRPC.
-2. `reply_to_core` всегда указывает на Core 0 для внешних RPC.
-3. Worker cores не обслуживают gRPC.
-4. Между ядрами нет gRPC hop — только queue + eventfd.
-5. Один key принадлежит ровно одному core.
-6. Core 0 ждёт readiness всех cores перед стартом gRPC.
-7. TxCoordinator работает только на Core 0.
+1. Core 0 is the sole ingress. Only it accepts gRPC.
+2. `reply_to_core` always points to Core 0 for external RPCs.
+3. Worker cores do not serve gRPC.
+4. No gRPC hop between cores — only queue + eventfd.
+5. One key belongs to exactly one core.
+6. Core 0 waits for all cores to be ready before starting gRPC.
+7. TxCoordinator runs only on Core 0.
 8. 2PC: prepare all → decision → finalize all.
-9. WAL пишется до мутации StorageEngine.
-10. Generation-based request ID предотвращает ABA.
+9. WAL is written before mutating StorageEngine.
+10. Generation-based request ID prevents ABA.
 
 ## Composition Root (`main.cpp`)
 
-Вся сборка зависимостей происходит в `main.cpp` (252 строки):
+All dependency wiring takes place in `main.cpp` (252 lines):
 
 ```
 Parse CLI → Create dirs → Topology check → Recovery/Repartition
@@ -122,29 +122,29 @@ Parse CLI → Create dirs → Topology check → Recovery/Repartition
 → Resolve in-doubt transactions → Start reaper timer → Run Core 0
 ```
 
-**Deferred pointer pattern**: GrpcHandler и CoreDispatcher имеют циклическую зависимость. Разрешается через захват указателя в lambda, который присваивается после создания обоих объектов.
+**Deferred pointer pattern**: GrpcHandler and CoreDispatcher have a circular dependency. It is resolved by capturing a pointer in a lambda; the pointer is assigned after both objects are created.
 
-## Модули документации
+## Documentation Modules
 
 ### Core
-- [Core-Task](Core-Task) — envelope сообщений
-- [Core-Worker](Core-Worker) — runtime ядра
-- [Core-CoreDispatcher](Core-CoreDispatcher) — диспетчер Core 0
-- [Core-SlabAllocator](Core-SlabAllocator) — аллокатор слотов
-- [Core-Clock](Core-Clock) — абстракция времени
+- [Core-Task](Core-Task) — message envelope
+- [Core-Worker](Core-Worker) — core runtime
+- [Core-CoreDispatcher](Core-CoreDispatcher) — Core 0 dispatcher
+- [Core-SlabAllocator](Core-SlabAllocator) — slot allocator
+- [Core-Clock](Core-Clock) — time abstraction
 - [Core-Types](Core-Types) — BinaryValue
 
-### Модули данных
-- [Storage-StorageEngine](Storage-StorageEngine) — MVCC-хранилище
-- [Execution-KvExecutor](Execution-KvExecutor) — исполнитель операций
-- [Router](Router) — маршрутизация
+### Data Modules
+- [Storage-StorageEngine](Storage-StorageEngine) — MVCC store
+- [Execution-KvExecutor](Execution-KvExecutor) — operation executor
+- [Router](Router) — routing
 
-### Протокол и async
-- [Handlers-GrpcHandler](Handlers-GrpcHandler) — gRPC обработчики
-- [Async-RequestTracker](Async-RequestTracker) — корреляция запросов
+### Protocol and Async
+- [Handlers-GrpcHandler](Handlers-GrpcHandler) — gRPC handlers
+- [Async-RequestTracker](Async-RequestTracker) — request correlation
 
-### Транзакции
-- [Transaction-TxCoordinator](Transaction-TxCoordinator) — 2PC координатор
+### Transactions
+- [Transaction-TxCoordinator](Transaction-TxCoordinator) — 2PC coordinator
 
 ### Durability
 - [WAL](WAL) — write-ahead log
@@ -152,9 +152,9 @@ Parse CLI → Create dirs → Topology check → Recovery/Repartition
 - [Recovery](Recovery) — crash recovery
 
 ### Reference
-- [gRPC-API](gRPC-API) — справочник API
-- [Build-Deploy](Build-Deploy) — сборка и запуск
+- [gRPC-API](gRPC-API) — API reference
+- [Build-Deploy](Build-Deploy) — build and run
 
-### Дизайн-решения
-- [Design-MVCC-Transactions](Design-MVCC-Transactions) — дизайн транзакционной модели
-- [Design-Binary-Values](Design-Binary-Values) — дизайн бинарных значений
+### Design Decisions
+- [Design-MVCC-Transactions](Design-MVCC-Transactions) — transaction model design
+- [Design-Binary-Values](Design-Binary-Values) — binary value design

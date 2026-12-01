@@ -1,77 +1,77 @@
 # podb Wiki
 
-> Thread-per-core in-memory KV engine на C++20 с MVCC, 2PC транзакциями, WAL durability и crash recovery.
+> Thread-per-core in-memory KV engine in C++20 with MVCC, 2PC transactions, WAL durability and crash recovery.
 
-## Что такое podb
+## What Is podb
 
-`podb` — key-value движок, где каждое ядро CPU владеет своей партицией данных. Внешний клиент общается по gRPC, а внутри процесса запросы маршрутизируются по `hash(key) % num_cores` через lock-free очереди.
+`podb` is a key-value engine where each CPU core owns its data partition. External clients communicate over gRPC, while requests within the process are routed by `hash(key) % num_cores` through lock-free queues.
 
-**Ключевые возможности:**
-- Нетранзакционные `Get` / `Set` с hash-based routing;
-- MVCC с Snapshot Isolation для транзакционных операций;
-- Two-Phase Commit (2PC) для multi-key транзакций;
-- Per-core WAL для durability;
-- Snapshot checkpointing для быстрого recovery;
-- Crash recovery с поддержкой repartitioning при смене числа ядер;
-- MVCC garbage collection с watermark.
+**Key features:**
+- Non-transactional `Get` / `Set` with hash-based routing;
+- MVCC with Snapshot Isolation for transactional operations;
+- Two-Phase Commit (2PC) for multi-key transactions;
+- Per-core WAL for durability;
+- Snapshot checkpointing for fast recovery;
+- Crash recovery with support for repartitioning when the core count changes;
+- MVCC garbage collection with a watermark.
 
-## Быстрый старт
+## Quick Start
 
 ```bash
 make build
 ./build/db_engine --cores 4 --port 9906 --data-dir ./data
 ```
 
-Подробнее: [Build-Deploy](Build-Deploy)
+More details: [Build-Deploy](Build-Deploy)
 
-## Навигация
+## Navigation
 
-### Архитектура
-- [Architecture-Overview](Architecture-Overview) — обзор системы, слои, принципы
-- [Request-Flow](Request-Flow) — путь нетранзакционного запроса
-- [Transaction-Flow](Transaction-Flow) — путь транзакции через 2PC
+### Architecture
+- [Architecture-Overview](Architecture-Overview) — system overview, layers, principles
+- [Request-Flow](Request-Flow) — non-transactional request flow
+- [Transaction-Flow](Transaction-Flow) — transaction flow through 2PC
 
-### Модули: Core
-- [Core-Task](Core-Task) — внутренний envelope сообщений (22 типа)
-- [Core-Worker](Core-Worker) — runtime ядра (event loop, transport, CPU affinity)
-- [Core-CoreDispatcher](Core-CoreDispatcher) — центральный диспетчер Core 0
-- [Core-SlabAllocator](Core-SlabAllocator) — generation-based аллокатор слотов
-- [Core-Clock](Core-Clock) — абстракция времени
+### Modules: Core
+- [Core-Task](Core-Task) — internal message envelope (22 types)
+- [Core-Worker](Core-Worker) — core runtime (event loop, transport, CPU affinity)
+- [Core-CoreDispatcher](Core-CoreDispatcher) — central dispatcher on Core 0
+- [Core-SlabAllocator](Core-SlabAllocator) — generation-based slot allocator
+- [Core-Clock](Core-Clock) — time abstraction
 - [Core-Types](Core-Types) — BinaryValue
 
-### Модули: Данные и выполнение
-- [Storage-StorageEngine](Storage-StorageEngine) — MVCC-хранилище
-- [Execution-KvExecutor](Execution-KvExecutor) — исполнитель операций
-- [Router](Router) — маршрутизация по ключам
+### Modules: Data and Execution
+- [Storage-StorageEngine](Storage-StorageEngine) — MVCC store
+- [Execution-KvExecutor](Execution-KvExecutor) — operation executor
+- [Router](Router) — key-based routing
 
-### Модули: Протокол и async
-- [Handlers-GrpcHandler](Handlers-GrpcHandler) — gRPC обработчики
-- [Async-RequestTracker](Async-RequestTracker) — корреляция запросов
+### Modules: Protocol and Async
+- [Handlers-GrpcHandler](Handlers-GrpcHandler) — gRPC handlers
+- [Async-RequestTracker](Async-RequestTracker) — request correlation
 
-### Модули: Транзакции
-- [Transaction-TxCoordinator](Transaction-TxCoordinator) — 2PC координатор
+### Modules: Transactions
+- [Transaction-TxCoordinator](Transaction-TxCoordinator) — 2PC coordinator
 
-### Модули: Durability
+### Modules: Durability
 - [WAL](WAL) — write-ahead log
 - [Checkpoint](Checkpoint) — snapshots
 - [Recovery](Recovery) — crash recovery
 
-### Справочники
-- [gRPC-API](gRPC-API) — полный API reference
-- [Build-Deploy](Build-Deploy) — сборка, запуск, Docker
+### References
+- [gRPC-API](gRPC-API) — full API reference
+- [Build-Deploy](Build-Deploy) — build, run, Docker
 
-### Дизайн-решения
+### Design Decisions
 - [Design-MVCC-Transactions](Design-MVCC-Transactions) — ACID, MVCC, 2PC, OCC, isolation levels
-- [Design-Binary-Values](Design-Binary-Values) — почему `vector<byte>`, а не `string`
+- [Design-Binary-Values](Design-Binary-Values) — why `vector<byte>` rather than `string`
 
-## Статистика проекта
+## Project Statistics
 
-| Метрика | Значение |
+| Metric | Value |
 |---------|----------|
 | LOC | ~12 600 |
-| Исходных файлов | 42 |
-| CMake-модулей | 12 |
+| Source files | 42 |
+| CMake modules | 12 |
 | gRPC RPC | 7 |
-| TaskType вариантов | 22 |
-| GTest исполняемых | 13 |
-| Язык | C++20 |
+| TaskType variants | 22 |
+| GTest executables | 13 |
+| Language | C++20 |

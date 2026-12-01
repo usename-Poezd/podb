@@ -1,8 +1,8 @@
-# Request-Flow — Путь запроса
+# Request-Flow — Request Flow
 
-## Что это
+## What It Is
 
-Полный end-to-end flow нетранзакционных `Get` и `Set` запросов через все слои системы.
+The complete end-to-end flow of non-transactional `Get` and `Set` requests through all system layers.
 
 ## Sequence diagram
 
@@ -28,17 +28,17 @@ sequenceDiagram
     CD->>R0: RouteTask(task)
     R0->>R0: owner = hash(key) % num_cores
 
-    alt Owner == Core 0 (локально)
+    alt Owner == Core 0 (local)
         R0->>KV: local_execute(task)
-    else Owner == Core N (удалённо)
+    else Owner == Core N (remote)
         R0->>T: workers_[N]->PushTask(task)
         T->>RN: eventfd wake → dequeue
         RN->>KV: local_execute(task)
     end
 
-    KV->>SE: Get(key) или Set(key, value)
+    KV->>SE: Get(key) or Set(key, value)
     SE-->>KV: result
-    KV->>KV: Сформировать response task
+    KV->>KV: Build response task
     KV->>T: workers_[0]->PushTask(response)
 
     T->>CD: eventfd wake → dequeue → Dispatch(response)
@@ -46,78 +46,78 @@ sequenceDiagram
     GH->>RT: Fulfill(request_id, response)
     Note over GH: Coroutine resumed
 
-    GH->>GH: Конвертация в protobuf
+    GH->>GH: Convert to protobuf
     GH-->>C: rpc.finish(response)
 ```
 
-## Пошаговое описание
+## Step-by-Step Description
 
-### Шаг 1: Клиент отправляет запрос
+### Step 1: Client Sends a Request
 
-Клиент подключается к единственному gRPC ingress на **Core 0** и вызывает `Get` или `Set`.
+The client connects to the sole gRPC ingress on **Core 0** and calls `Get` or `Set`.
 
-### Шаг 2: GrpcHandler создаёт Task
+### Step 2: GrpcHandler Creates a Task
 
-[GrpcHandler](Handlers-GrpcHandler) конвертирует protobuf-запрос во внутренний [Task](Core-Task):
-- `task.type = GET_REQUEST` или `SET_REQUEST`
+[GrpcHandler](Handlers-GrpcHandler) converts the protobuf request into an internal [Task](Core-Task):
+- `task.type = GET_REQUEST` or `SET_REQUEST`
 - `task.key = req.key()`
-- `task.value = FromProtoBytes(req.value())` (только для Set)
+- `task.value = FromProtoBytes(req.value())` (only for Set)
 
-### Шаг 3: RequestTracker выделяет correlation slot
+### Step 3: RequestTracker Allocates a Correlation Slot
 
-[RequestTracker](Async-RequestTracker) через [SlabAllocator](Core-SlabAllocator):
-- выдаёт `request_id = (generation << 32) | index`
-- сохраняет completion handler
-- помечает `task.reply_to_core = 0`
+[RequestTracker](Async-RequestTracker), through [SlabAllocator](Core-SlabAllocator):
+- issues `request_id = (generation << 32) | index`
+- saves the completion handler
+- sets `task.reply_to_core = 0`
 
-### Шаг 4: Coroutine приостанавливается
+### Step 4: Coroutine Is Suspended
 
-`WaitForResponse()` использует `async_initiate` + `co_await` — coroutine suspended до прихода ответа.
+`WaitForResponse()` uses `async_initiate` + `co_await` — the coroutine is suspended until the response arrives.
 
-### Шаг 5: CoreDispatcher направляет в Router
+### Step 5: CoreDispatcher Forwards to Router
 
-[CoreDispatcher](Core-CoreDispatcher) видит request task → `Router.RouteTask()`.
+[CoreDispatcher](Core-CoreDispatcher) sees a request task → `Router.RouteTask()`.
 
-### Шаг 6: Router вычисляет owner
+### Step 6: Router Computes the Owner
 
 [Router](Router): `owner = std::hash<std::string>{}(key) % num_cores`
 
-**Два сценария:**
-- **Локально** (owner == Core 0): `local_execute(task)` → KvExecutor сразу;
-- **Удалённо** (owner == Core N): `workers_[N]->PushTask(task)` → transport.
+**Two scenarios:**
+- **Local** (owner == Core 0): `local_execute(task)` → KvExecutor directly;
+- **Remote** (owner == Core N): `workers_[N]->PushTask(task)` → transport.
 
-### Шаг 7: Transport (если удалённо)
+### Step 7: Transport (If Remote)
 
-[Worker](Core-Worker): task помещается в `ConcurrentQueue` целевого ядра, `eventfd` будит его event loop.
+[Worker](Core-Worker): the task is placed in the target core's `ConcurrentQueue`, and `eventfd` wakes its event loop.
 
-### Шаг 8: KvExecutor выполняет
+### Step 8: KvExecutor Executes
 
-На owner core [KvExecutor](Execution-KvExecutor) вызывает [StorageEngine](Storage-StorageEngine):
+On the owner core, [KvExecutor](Execution-KvExecutor) calls [StorageEngine](Storage-StorageEngine):
 - `GET_REQUEST` → `storage.Get(key)`
 - `SET_REQUEST` → `storage.Set(key, value)`
 
-### Шаг 9: Response возвращается на Core 0
+### Step 9: Response Returns to Core 0
 
-KvExecutor формирует response task и отправляет через `workers_[0]->PushTask()`.
+KvExecutor builds a response task and sends it through `workers_[0]->PushTask()`.
 
-### Шаг 10: CoreDispatcher → GrpcHandler
+### Step 10: CoreDispatcher → GrpcHandler
 
-CoreDispatcher распознаёт response task → `GrpcHandler.ResumeCoroutine(request_id, response)`.
+CoreDispatcher recognizes a response task → `GrpcHandler.ResumeCoroutine(request_id, response)`.
 
-### Шаг 11: Coroutine возобновляется
+### Step 11: Coroutine Resumes
 
-`RequestTracker.Fulfill()` вызывает completion handler → coroutine resumed → protobuf response сформирован → `rpc.finish()`.
+`RequestTracker.Fulfill()` calls the completion handler → coroutine resumed → protobuf response built → `rpc.finish()`.
 
-## Время жизни request_id
+## request_id Lifetime
 
 ```
-Allocate → [в Task.request_id] → transport → [в response.request_id] → Fulfill → Free
+Allocate → [in Task.request_id] → transport → [in response.request_id] → Fulfill → Free
 ```
 
-Generation инкрементируется при Free, предотвращая ABA при переиспользовании слота.
+Generation is incremented on Free, preventing ABA when the slot is reused.
 
-## См. также
+## See Also
 
-- [Transaction-Flow](Transaction-Flow) — flow транзакционных запросов через 2PC
-- [Architecture-Overview](Architecture-Overview) — общая архитектура
-- [gRPC-API](gRPC-API) — API-методы Get и Set
+- [Transaction-Flow](Transaction-Flow) — transactional request flow through 2PC
+- [Architecture-Overview](Architecture-Overview) — overall architecture
+- [gRPC-API](gRPC-API) — Get and Set API methods

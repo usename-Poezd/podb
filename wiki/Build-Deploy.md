@@ -1,81 +1,81 @@
-# Build-Deploy — Сборка и запуск
+# Build-Deploy — Build and Run
 
-## Зависимости
+## Dependencies
 
-Проект использует `vcpkg` для управления зависимостями. Если `VCPKG_ROOT` не выставлен, `Makefile` использует `/opt/vcpkg`.
+The project uses `vcpkg` to manage dependencies. If `VCPKG_ROOT` is not set, `Makefile` uses `/opt/vcpkg`.
 
-### Основные зависимости (`vcpkg.json`)
+### Main Dependencies (`vcpkg.json`)
 
-| Зависимость | Для чего |
+| Dependency | Purpose |
 |-------------|----------|
-| `gRPC` | Внешний протокол (gRPC-сервер на Core 0) |
-| `Protobuf` | Сериализация сообщений |
-| `asio-grpc` | Интеграция gRPC с boost::asio awaitable coroutines |
-| `concurrentqueue` | Lock-free очереди между ядрами (`moodycamel::ConcurrentQueue`) |
+| `gRPC` | External protocol (gRPC server on Core 0) |
+| `Protobuf` | Message serialization |
+| `asio-grpc` | Integration of gRPC with boost::asio awaitable coroutines |
+| `concurrentqueue` | Lock-free queues between cores (`moodycamel::ConcurrentQueue`) |
 | `Boost` | `asio` (event loop), `program_options` (CLI) |
-| `jemalloc` | Аллокатор памяти |
-| `gtest` | Тестовый фреймворк (Google Test) |
+| `jemalloc` | Memory allocator |
+| `gtest` | Testing framework (Google Test) |
 
-## Make-таргеты
+## Make Targets
 
 ```bash
-make configure          # CMake + vcpkg, экспорт compile_commands.json
-make build              # Параллельная сборка (-j nproc), auto-configure если нужно
-make test               # Запуск всех GTest-тестов через ctest
-make proto              # Регенерация protobuf/gRPC из proto/service.proto
+make configure          # CMake + vcpkg, export compile_commands.json
+make build              # Parallel build (-j nproc), auto-configure if needed
+make test               # Run all GTest tests via ctest
+make proto              # Regenerate protobuf/gRPC from proto/service.proto
 make clean              # rm -rf build/
-make docker-build       # Сборка Docker-образа (Ubuntu 24.04 + vcpkg)
-make docker-run         # Запуск с --privileged (для CPU affinity)
+make docker-build       # Build Docker image (Ubuntu 24.04 + vcpkg)
+make docker-run         # Run with --privileged (for CPU affinity)
 ```
 
-## CLI-аргументы
+## CLI Arguments
 
 ```bash
 ./build/db_engine [OPTIONS]
 ```
 
-| Аргумент | Short | Тип | По умолчанию | Описание |
+| Argument | Short | Type | Default | Description |
 |----------|-------|-----|--------------|----------|
-| `--cores` | `-c` | int | `min(2, hardware_concurrency)` | Количество worker-потоков/ядер |
-| `--port` | `-p` | int | `9906` | TCP-порт для gRPC-сервера |
-| `--data-dir` | `-d` | string | `./data` | Директория для WAL-файлов и snapshot'ов |
-| `--repartition-on-recovery` | — | bool | `false` | Разрешить offline repartitioning при изменении `--cores` |
-| `--verbose` | `-v` | bool | `false` | Включить per-request debug-логи (`>>>`/`<<<`/`ROUT`/`EXEC`, см. [Логирование](#логирование-verbose)) |
-| `--help` | `-h` | flag | — | Показать справку |
+| `--cores` | `-c` | int | `min(2, hardware_concurrency)` | Number of worker threads/cores |
+| `--port` | `-p` | int | `9906` | TCP port for the gRPC server |
+| `--data-dir` | `-d` | string | `./data` | Directory for WAL files and snapshots |
+| `--repartition-on-recovery` | — | bool | `false` | Allow offline repartitioning when `--cores` changes |
+| `--verbose` | `-v` | bool | `false` | Enable per-request debug logs (`>>>`/`<<<`/`ROUT`/`EXEC`, see [Logging](#logging---verbose)) |
+| `--help` | `-h` | flag | — | Show help |
 
-### Примеры запуска
+### Run Examples
 
 ```bash
-# Минимальный запуск (2 ядра, порт 9906, data в ./data)
+# Minimal run (2 cores, port 9906, data in ./data)
 ./build/db_engine
 
-# Продакшн-конфигурация
+# Production configuration
 ./build/db_engine --cores 8 --port 9906 --data-dir /var/lib/podb/data
 
-# С разрешением repartitioning при смене числа ядер
+# Allow repartitioning when the core count changes
 ./build/db_engine --cores 6 --data-dir ./data --repartition-on-recovery
 
-# С трейсингом каждого запроса (для отладки, не для продакшна)
+# Trace each request (for debugging, not for production)
 ./build/db_engine --cores 2 --verbose
 ```
 
-## Логирование (`--verbose`)
+## Logging (`--verbose`)
 
-По умолчанию `db_engine` не логирует отдельные запросы — `--verbose` включает
-per-request debug-трейсы (`>>> GET`, `<<< SET`, `ROUT ... → Core N`, `EXEC
-PREPARE tx=...` и т.п.) во всех hot-path точках: `GrpcHandler` (каждый
-Get/Set/Begin/Execute/Commit/Rollback/Heartbeat), `Router` (каждая
-маршрутизация между ядрами) и `KvExecutor` (каждое исполнение на core).
+By default, `db_engine` does not log individual requests — `--verbose` enables
+per-request debug traces (`>>> GET`, `<<< SET`, `ROUT ... → Core N`, `EXEC
+PREPARE tx=...`, etc.) at all hot-path points: `GrpcHandler` (every
+Get/Set/Begin/Execute/Commit/Rollback/Heartbeat), `Router` (every
+route between cores) and `KvExecutor` (every execution on a core).
 
-Это не бесплатно: нагрузочное тестирование (`bench/`) и `perf`-профилирование
-показали, что безусловный `printf` в этих местах отъедал ~2.8% CPU одного
-ingress-потока (Core 0) на каждый RPC — сам вызов плюс цепочка
-`__vfprintf_internal → write()`. Поэтому логирование гейтится единым
-рантайм-флагом `db::g_verbose_logging` (`src/core/verbose_log.h`),
-выставляемым один раз в `main.cpp` до старта worker-потоков (после этого
-только читается — синхронизация не нужна, happens-before через
-`std::thread::start()`). Все вызовы обёрнуты макросом `PODB_VLOG(...)`
-вместо голого `std::printf(...)`:
+This is not free: load testing (`bench/`) and `perf` profiling
+showed that unconditional `printf` calls at these points consumed ~2.8% of one
+ingress thread's CPU (Core 0) per RPC — the call itself plus the
+`__vfprintf_internal → write()` chain. Logging is therefore gated by a single
+runtime flag, `db::g_verbose_logging` (`src/core/verbose_log.h`),
+set once in `main.cpp` before worker threads start (after that,
+it is read-only — no synchronization is needed, with happens-before through
+`std::thread::start()`). All calls are wrapped in the `PODB_VLOG(...)` macro
+instead of bare `std::printf(...)`:
 
 ```cpp
 #define PODB_VLOG(...)             \
@@ -86,19 +86,19 @@ ingress-потока (Core 0) на каждый RPC — сам вызов плю
   } while (0)
 ```
 
-Макрос (а не функция-обёртка) — намеренный выбор: при выключенном флаге
-аргументы формата вообще не вычисляются, а не просто отбрасываются после
-вычисления. При `--verbose` не заданном стоимость в hot path — одна проверка
-`bool`, не пропуски операции ввода-вывода.
+A macro (rather than a wrapper function) is a deliberate choice: when the flag is off,
+format arguments are not evaluated at all, rather than simply discarded after
+evaluation. Without `--verbose`, the hot-path cost is one
+`bool` check, not skipped I/O operations.
 
-Используйте `--verbose` только для отладки на дев-стенде — на реальной
-нагрузке (сотни-тысячи RPC/с) он снова создаёт тот же ~3% overhead и заливает
-stdout построчно (`bench/scripts/scale_by_cores.sh` поэтому всегда
-перенаправляет вывод `db_engine` в файл, а не в терминал).
+Use `--verbose` only for debugging in a development environment — under real
+load (hundreds to thousands of RPC/s), it again creates the same ~3% overhead and floods
+stdout line by line (which is why `bench/scripts/scale_by_cores.sh` always
+redirects `db_engine` output to a file rather than the terminal).
 
-## Структура CMake-модулей
+## CMake Module Structure
 
-| Библиотека | Содержимое | Зависимости |
+| Library | Contents | Dependencies |
 |-----------|-----------|-------------|
 | `db_api` | Generated `.pb.cc` / `.grpc.pb.cc` | gRPC++, protobuf |
 | `db_core` | Worker, Task, SlabAllocator, CoreDispatcher, Clock, Types, VerboseLog (header-only) | asio-grpc, concurrentqueue, jemalloc |
@@ -111,18 +111,18 @@ stdout построчно (`bench/scripts/scale_by_cores.sh` поэтому вс
 | `db_wal` | WalWriter, WalReader, WalRecord, CRC32c | db_core |
 | `db_checkpoint` | CheckpointWriter, CheckpointReader | db_wal, db_storage |
 | `db_recovery` | RecoveryManager | db_wal, db_checkpoint, db_storage |
-| `db_engine` | main.cpp (executable) | все вышеперечисленные + Boost::program_options |
+| `db_engine` | main.cpp (executable) | all of the above + Boost::program_options |
 
-## Тестирование
+## Testing
 
-Проект содержит 13 GTest-исполняемых файлов:
+The project contains 13 GTest executables:
 
-| Тест | Что проверяет |
+| Test | What It Checks |
 |------|--------------|
 | `storage_mvcc_test` | MVCC: version chains, snapshot isolation, write intents |
 | `storage_gc_test` | Garbage collection: watermark, tombstone cleanup |
-| `kv_executor_test` | KvExecutor: dispatch GET/SET/TX операций |
-| `kv_executor_wal_test` | KvExecutor: интеграция с WAL |
+| `kv_executor_test` | KvExecutor: dispatch of GET/SET/TX operations |
+| `kv_executor_wal_test` | KvExecutor: WAL integration |
 | `wal_record_test` | WalRecord: serialize/deserialize, CRC32c |
 | `wal_writer_test` | WalWriter/Reader: append, sync, recovery |
 | `checkpoint_test` | Checkpoint: write/read, atomic pattern |
@@ -134,55 +134,55 @@ stdout построчно (`bench/scripts/scale_by_cores.sh` поэтому вс
 | `smoke_test` | End-to-end smoke test |
 
 ```bash
-make test  # Запуск всех тестов
+make test  # Run all tests
 ```
 
 ## Docker
 
 ```bash
-# Сборка образа
+# Build image
 make docker-build
-# Базовый образ: Ubuntu 24.04, vcpkg at /opt/vcpkg
+# Base image: Ubuntu 24.04, vcpkg at /opt/vcpkg
 
-# Запуск
+# Run
 make docker-run
-# --privileged обязателен для pthread_setaffinity_np (CPU pinning)
+# --privileged is required for pthread_setaffinity_np (CPU pinning)
 ```
 
-### Почему `--privileged`
+### Why `--privileged`
 
-`podb` использует `pthread_setaffinity_np()` для привязки каждого worker-потока к конкретному CPU. Без `--privileged` (или `CAP_SYS_NICE`) эта операция завершится с ошибкой.
+`podb` uses `pthread_setaffinity_np()` to pin each worker thread to a specific CPU. Without `--privileged` (or `CAP_SYS_NICE`), this operation will fail.
 
-## Файлы проекта
+## Project Files
 
-| Файл | Описание |
+| File | Description |
 |------|----------|
-| `CMakeLists.txt` | Главный CMake (C++20, -O3, vcpkg toolchain) |
-| `Makefile` | Обёртка над CMake с удобными таргетами |
-| `vcpkg.json` | Декларация зависимостей |
-| `Dockerfile` | Сборочный образ |
+| `CMakeLists.txt` | Main CMake (C++20, -O3, vcpkg toolchain) |
+| `Makefile` | Wrapper around CMake with convenient targets |
+| `vcpkg.json` | Dependency declaration |
+| `Dockerfile` | Build image |
 | `.clang-format` | LLVM style, 100-col limit |
-| `.clang-tidy` | Статический анализ (clang-analyzer, bugprone, modernize, ...) |
-| `.clangd` | Конфигурация LSP (`UnusedIncludes: Strict`) |
-| `compile_commands.json` | Симлинк на `build/compile_commands.json` (gitignored) |
+| `.clang-tidy` | Static analysis (clang-analyzer, bugprone, modernize, ...) |
+| `.clangd` | LSP configuration (`UnusedIncludes: Strict`) |
+| `compile_commands.json` | Symlink to `build/compile_commands.json` (gitignored) |
 
-## Данные на диске
+## Data on Disk
 
 ```
 data/
-├── core_0.wal          # WAL для Core 0 (координатор + данные)
-├── core_1.wal          # WAL для Core 1
+├── core_0.wal          # WAL for Core 0 (coordinator + data)
+├── core_1.wal          # WAL for Core 1
 ├── ...
-├── core_N.wal          # WAL для Core N
-├── core_0.snap         # Checkpoint для Core 0
-├── core_1.snap         # Checkpoint для Core 1
+├── core_N.wal          # WAL for Core N
+├── core_0.snap         # Checkpoint for Core 0
+├── core_1.snap         # Checkpoint for Core 1
 ├── ...
-└── topology.meta       # Метаданные топологии (num_cores, layout_epoch)
+└── topology.meta       # Topology metadata (num_cores, layout_epoch)
 ```
 
-## См. также
+## See Also
 
-- [Architecture-Overview](Architecture-Overview) — общая архитектура системы
-- [WAL](WAL) — формат WAL-файлов
-- [Checkpoint](Checkpoint) — формат snapshot-файлов
-- [Recovery](Recovery) — процесс восстановления после crash
+- [Architecture-Overview](Architecture-Overview) — overall system architecture
+- [WAL](WAL) — WAL file format
+- [Checkpoint](Checkpoint) — snapshot file format
+- [Recovery](Recovery) — recovery process after a crash

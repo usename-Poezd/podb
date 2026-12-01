@@ -1,10 +1,10 @@
-# Transaction-Flow — Путь транзакции
+# Transaction-Flow — Transaction path
 
-## Что это
+## What it is
 
-Полный end-to-end flow транзакции через 2PC: Begin → Execute → Commit (Prepare → Vote → Finalize).
+The complete end-to-end transaction flow through 2PC: Begin → Execute → Commit (Prepare → Vote → Finalize).
 
-## Полный sequence diagram
+## Complete sequence diagram
 
 ```mermaid
 sequenceDiagram
@@ -18,7 +18,7 @@ sequenceDiagram
     participant KV3 as KvExecutor<br/>(Core 3)
     participant SE3 as StorageEngine<br/>(Core 3)
 
-    Note over C,SE3: === Фаза BEGIN ===
+    Note over C,SE3: === BEGIN phase ===
     C->>GH: BeginTransaction("SNAPSHOT")
     GH->>TC: TX_BEGIN_REQUEST
     TC->>TC: tx_id=42, snapshot_ts=1000
@@ -26,7 +26,7 @@ sequenceDiagram
     TC-->>GH: TX_BEGIN_RESPONSE
     GH-->>C: tx_id=42, snapshot_ts=1000
 
-    Note over C,SE3: === Фаза EXECUTE ===
+    Note over C,SE3: === EXECUTE phase ===
     C->>GH: Execute(tx=42, GET, "keyA")
     GH->>TC: TX_EXECUTE_GET_REQUEST
     TC->>R: RouteTask (hash("keyA") → Core 1)
@@ -49,7 +49,7 @@ sequenceDiagram
     TC-->>GH: response
     GH-->>C: success=true
 
-    Note over C,SE3: === Фаза COMMIT (2PC) ===
+    Note over C,SE3: === COMMIT phase (2PC) ===
     C->>GH: Commit(tx=42)
     GH->>TC: TX_COMMIT_REQUEST
     TC->>TC: state → PREPARING
@@ -64,10 +64,10 @@ sequenceDiagram
     KV3-->>TC: TX_PREPARE_RESPONSE (YES)
 
     Note over TC,SE3: --- Decision ---
-    TC->>TC: Все YES → commit_ts=1001
-    TC->>TC: WAL: Append(COMMIT_DECISION) — без Sync()
-    TC->>TC: state → COMMITTED, staged в pending_group_commits_
-    Note over TC: ⏱ group commit: до 1мс ожидания,<br/>затем один Sync() на весь батч
+    TC->>TC: All YES → commit_ts=1001
+    TC->>TC: WAL: Append(COMMIT_DECISION) — without Sync()
+    TC->>TC: state → COMMITTED, staged in pending_group_commits_
+    Note over TC: ⏱ group commit: up to 1ms wait,<br/>then one Sync() for the entire batch
     TC->>TC: FlushPendingCommits(): Sync()
 
     Note over TC,SE3: --- Finalize ---
@@ -83,65 +83,65 @@ sequenceDiagram
     GH-->>C: success=true
 ```
 
-## Пошаговое описание
+## Step-by-step description
 
 ### 1. Begin
 
-Клиент вызывает `BeginTransaction` (опционально с `priority`). [TxCoordinator](Transaction-TxCoordinator) на Core 0:
-- назначает `tx_id` (автоинкремент);
-- назначает `snapshot_ts` (автоинкремент);
-- назначает `priority` (из запроса, либо `kTxPriorityNormal` по умолчанию — см. [[Design-MVCC-Transactions]]);
-- создаёт `TxRecord` со state=ACTIVE;
-- пишет `TX_BEGIN` в WAL Core 0;
-- возвращает `tx_id`, `snapshot_ts` и фактически назначенный `priority` клиенту.
+The client calls `BeginTransaction` (optionally with `priority`). [TxCoordinator](Transaction-TxCoordinator) on Core 0:
+- assigns `tx_id` (auto-increment);
+- assigns `snapshot_ts` (auto-increment);
+- assigns `priority` (from the request, or `kTxPriorityNormal` by default — see [[Design-MVCC-Transactions]]);
+- creates a `TxRecord` with state=ACTIVE;
+- writes `TX_BEGIN` to Core 0's WAL;
+- returns `tx_id`, `snapshot_ts`, and the actually assigned `priority` to the client.
 
 ### 2. Execute
 
-Для каждой операции внутри транзакции:
+For each operation within the transaction:
 
-**GET**: маршрутизируется на owner core → `MvccGet(key, snapshot_ts, tx_id)`:
-- Видит собственные intent'ы (read-your-own-writes);
-- Видит committed версии ≤ snapshot_ts;
-- Не видит чужие intent'ы.
+**GET**: routed to the owner core → `MvccGet(key, snapshot_ts, tx_id)`:
+- Sees its own intents (read-your-own-writes);
+- Sees committed versions ≤ snapshot_ts;
+- Does not see other transactions' intents.
 
-**SET**: TxCoordinator подставляет `priority` транзакции в задачу и маршрутизирует на owner core → `WriteIntent(key, value, tx_id)`:
-- Создаёт uncommitted intent;
-- Если другая транзакция уже имеет intent → `WRITE_CONFLICT`, owner core считает `retry_after_ms` по streak-у конфликтов и `priority` (см. ниже);
-- INTENT записывается в WAL (только при успехе);
-- TxCoordinator добавляет ядро в `participant_cores`.
+**SET**: TxCoordinator inserts the transaction's `priority` into the task and routes it to the owner core → `WriteIntent(key, value, tx_id)`:
+- Creates an uncommitted intent;
+- If another transaction already has an intent → `WRITE_CONFLICT`; the owner core calculates `retry_after_ms` from the conflict streak and `priority` (see below);
+- INTENT is written to WAL (only on success);
+- TxCoordinator adds the core to `participant_cores`.
 
 ### 3. Commit — Prepare phase
 
-TxCoordinator отправляет `TX_PREPARE_REQUEST` на каждый participant core.
+TxCoordinator sends `TX_PREPARE_REQUEST` to each participant core.
 
-Каждый participant:
-1. `StorageEngine.ValidatePrepare(tx_id)` — проверяет, что все intent'ы на месте;
-2. WAL: запись PREPARE;
-3. `WAL.Sync()` — **fdatasync** обеспечивает durability перед голосованием;
-4. Возвращает YES или NO.
+Each participant:
+1. `StorageEngine.ValidatePrepare(tx_id)` — checks that all intents are in place;
+2. WAL: writes PREPARE;
+3. `WAL.Sync()` — **fdatasync** ensures durability before voting;
+4. Returns YES or NO.
 
 ### 4. Commit — Decision phase
 
-TxCoordinator собирает голоса:
-- **Все YES** → назначает `commit_ts`, пишет `COMMIT_DECISION` в WAL (`Append`, без немедленного `Sync()`),
-  откладывает finalize в `pending_group_commits_`. Реальный `Sync()` (один на все транзакции, накопленные с
-  прошлого раза) делает периодический `FlushPendingCommits()` — **group commit**, см.
-  [Transaction-TxCoordinator § Group commit](Transaction-TxCoordinator#group-commit--батчинг-fsync). Finalize
-  (шаг 5) не начинается раньше, чем этот `Sync()` отработает — клиент не может узнать об успешном commit раньше
-  реальной durability;
-- **Хотя бы один NO** → пишет `ABORT_DECISION` в WAL (без `Sync()` — не входит в group commit, см. ниже).
+TxCoordinator collects votes:
+- **All YES** → assigns `commit_ts`, writes `COMMIT_DECISION` to WAL (`Append`, without an immediate `Sync()`),
+  defers finalize in `pending_group_commits_`. The actual `Sync()` (one for all transactions accumulated since
+  the previous call) is performed by periodic `FlushPendingCommits()` — **group commit**, see
+  [Transaction-TxCoordinator § Group commit](Transaction-TxCoordinator#group-commit--fsync-batching). Finalize
+  (step 5) does not begin before this `Sync()` completes — the client cannot learn of a successful commit before
+  actual durability;
+- **At least one NO** → writes `ABORT_DECISION` to WAL (without `Sync()` — not part of group commit, see below).
 
 ### 5. Commit — Finalize phase
 
-TxCoordinator рассылает `TX_FINALIZE_COMMIT_REQUEST` или `TX_FINALIZE_ABORT_REQUEST`.
+TxCoordinator sends `TX_FINALIZE_COMMIT_REQUEST` or `TX_FINALIZE_ABORT_REQUEST`.
 
-**На COMMIT**: participant вызывает `CommitTransaction(tx_id, commit_ts)` — intent'ы промоутятся в committed версии.
+**On COMMIT**: the participant calls `CommitTransaction(tx_id, commit_ts)` — intents are promoted to committed versions.
 
-**На ABORT**: participant вызывает `AbortTransaction(tx_id)` — intent'ы удаляются.
+**On ABORT**: the participant calls `AbortTransaction(tx_id)` — intents are removed.
 
 ### 6. Response
 
-Когда все participant'ы подтвердили finalize → ответ возвращается клиенту.
+Once all participants acknowledge finalize → the response is returned to the client.
 
 ## Rollback
 
@@ -160,9 +160,9 @@ sequenceDiagram
     TC-->>C: success=true
 ```
 
-## Конфликтные сценарии
+## Conflict scenarios
 
-### Write-Write конфликт
+### Write-Write conflict
 
 ```
 Tx1: WriteIntent("key", "A", tx_id=1) → OK
@@ -170,32 +170,32 @@ Tx2: WriteIntent("key", "B", tx_id=2) → WRITE_CONFLICT
      → Execute response: success=false, error="write_write_conflict", retry_after_ms=N
 ```
 
-Обнаруживается **сразу** при Execute, не при Commit. Решается по no-wait — первый intent побеждает, возраст/приоритет транзакции исход не меняет.
+Detected **immediately** at Execute, not at Commit. Resolved using no-wait — the first intent wins; the transaction's age/priority does not change the outcome.
 
-`retry_after_ms` — подсказка клиенту (экспоненциальный backoff с jitter, масштабируемый по `priority` транзакции), а не гарантия того, что повтор пройдёт успешно. Подробности и границы этого механизма — [[Design-MVCC-Transactions]], раздел «Priority + retry-backoff».
+`retry_after_ms` is a hint to the client (exponential backoff with jitter, scaled by the transaction's `priority`), not a guarantee that a retry will succeed. For details and limitations of this mechanism, see [[Design-MVCC-Transactions]], “Priority + retry-backoff”.
 
 ### Stale transaction
 
 ```
-Tx начата → клиент исчез → нет heartbeat → 30с timeout
+Tx started → client disappeared → no heartbeat → 30s timeout
 → ReapStaleTransactions() → state=ABORTED → FINALIZE_ABORT
 ```
 
-## WAL-записи в контексте транзакции
+## WAL records in the transaction context
 
-| Фаза | Компонент | WAL-запись | Sync? |
+| Phase | Component | WAL record | Sync? |
 |------|-----------|-----------|-------|
-| Begin | TxCoordinator (Core 0) | TX_BEGIN | Нет |
-| Execute SET | KvExecutor (owner core) | INTENT | Нет |
-| Prepare YES | KvExecutor (owner core) | PREPARE | **Да** (сразу, не батчится) |
-| Decision (commit) | TxCoordinator (Core 0) | COMMIT_DECISION | **Да, но батчится** — group commit, до 1мс, один `Sync()` на несколько транзакций сразу |
-| Decision (abort) | TxCoordinator (Core 0) | ABORT_DECISION | Нет |
-| Finalize | KvExecutor (owner core) | COMMIT/ABORT_FINALIZE | Нет |
+| Begin | TxCoordinator (Core 0) | TX_BEGIN | No |
+| Execute SET | KvExecutor (owner core) | INTENT | No |
+| Prepare YES | KvExecutor (owner core) | PREPARE | **Yes** (immediate, not batched) |
+| Decision (commit) | TxCoordinator (Core 0) | COMMIT_DECISION | **Yes, but batched** — group commit, up to 1ms, one `Sync()` for several transactions at once |
+| Decision (abort) | TxCoordinator (Core 0) | ABORT_DECISION | No |
+| Finalize | KvExecutor (owner core) | COMMIT/ABORT_FINALIZE | No |
 
-## См. также
+## See also
 
-- [Request-Flow](Request-Flow) — flow нетранзакционных запросов
-- [Transaction-TxCoordinator](Transaction-TxCoordinator) — детали координатора
-- [Storage-StorageEngine](Storage-StorageEngine) — MVCC-механика
-- [gRPC-API](gRPC-API) — API транзакционных методов
-- [Recovery](Recovery) — восстановление in-doubt транзакций
+- [Request-Flow](Request-Flow) — non-transactional request flow
+- [Transaction-TxCoordinator](Transaction-TxCoordinator) — coordinator details
+- [Storage-StorageEngine](Storage-StorageEngine) — MVCC mechanics
+- [gRPC-API](gRPC-API) — transactional method API
+- [Recovery](Recovery) — recovery of in-doubt transactions

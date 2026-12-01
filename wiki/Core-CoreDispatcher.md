@@ -1,50 +1,50 @@
-# Core-CoreDispatcher — Центральный диспетчер Core 0
+# Core-CoreDispatcher — Central dispatcher on Core 0
 
-## Что это
+## What it is
 
-`CoreDispatcher` (`src/core/core_dispatcher.h`) — центральная развилка на ingress core (Core 0). Маршрутизирует входящие задачи к нужному обработчику по типу: requests → Router, responses → GrpcHandler, tx control → TxCoordinator.
+`CoreDispatcher` (`src/core/core_dispatcher.h`) is the central branching point on the ingress core (Core 0). It routes incoming tasks to the appropriate handler by type: requests → Router, responses → GrpcHandler, tx control → TxCoordinator.
 
-## Зачем нужно
+## Why it is needed
 
-На Core 0 сходятся два потока:
-- **Новые запросы** от GrpcHandler → нужно маршрутизировать через Router;
-- **Ответы** от worker cores → нужно вернуть в GrpcHandler;
-- **TX-управление** — Begin/Commit/Rollback/Heartbeat → TxCoordinator;
-- **2PC responses** — Prepare/Finalize ответы → TxCoordinator.
+Two flows converge on Core 0:
+- **New requests** from GrpcHandler → must be routed through Router;
+- **Responses** from worker cores → must be returned to GrpcHandler;
+- **TX control** — Begin/Commit/Rollback/Heartbeat → TxCoordinator;
+- **2PC responses** — Prepare/Finalize responses → TxCoordinator.
 
-Без CoreDispatcher эта развилка размазалась бы по `main.cpp`, `Worker` и handler-коду.
+Without CoreDispatcher, this branching logic would be scattered across `main.cpp`, `Worker`, and handler code.
 
-## Как работает
+## How it works
 
-### Диспетчеризация (6 веток)
+### Dispatch (6 branches)
 
 ```mermaid
 flowchart TD
     START["Dispatch(task)"] --> CHK1{"TX_PREPARE<br/>_RESPONSE?"}
-    CHK1 -->|Да| TC_PREP["TxCoordinator<br/>.HandlePrepareResponse()"]
-    CHK1 -->|Нет| CHK2{"TX_FINALIZE<br/>_RESPONSE?"}
-    CHK2 -->|Да| TC_FIN["TxCoordinator<br/>.HandleFinalizeResponse()"]
-    CHK2 -->|Нет| CHK3{"Любой<br/>Response?"}
-    CHK3 -->|Да| GH["GrpcHandler<br/>.ResumeCoroutine(rid, resp)"]
-    CHK3 -->|Нет| CHK4{"TX Control?<br/>(BEGIN/COMMIT/<br/>ROLLBACK/HB)"}
-    CHK4 -->|Да| TC_CTRL["TxCoordinator<br/>.HandleControl()"]
-    CHK4 -->|Нет| CHK5{"TX Execute?<br/>(EXEC_GET/<br/>EXEC_SET)"}
-    CHK5 -->|Да| TC_EXEC["TxCoordinator<br/>.HandleExecute()"]
-    CHK5 -->|Нет| ROUTER["Router<br/>.RouteTask()"]
+    CHK1 -->|Yes| TC_PREP["TxCoordinator<br/>.HandlePrepareResponse()"]
+    CHK1 -->|No| CHK2{"TX_FINALIZE<br/>_RESPONSE?"}
+    CHK2 -->|Yes| TC_FIN["TxCoordinator<br/>.HandleFinalizeResponse()"]
+    CHK2 -->|No| CHK3{"Any<br/>Response?"}
+    CHK3 -->|Yes| GH["GrpcHandler<br/>.ResumeCoroutine(rid, resp)"]
+    CHK3 -->|No| CHK4{"TX Control?<br/>(BEGIN/COMMIT/<br/>ROLLBACK/HB)"}
+    CHK4 -->|Yes| TC_CTRL["TxCoordinator<br/>.HandleControl()"]
+    CHK4 -->|No| CHK5{"TX Execute?<br/>(EXEC_GET/<br/>EXEC_SET)"}
+    CHK5 -->|Yes| TC_EXEC["TxCoordinator<br/>.HandleExecute()"]
+    CHK5 -->|No| ROUTER["Router<br/>.RouteTask()"]
 ```
 
-### Приоритет проверок
+### Check priority
 
-1. **TX_PREPARE_RESPONSE** → TxCoordinator (2PC голосование);
-2. **TX_FINALIZE_*_RESPONSE** → TxCoordinator (2PC финализация);
-3. **Любой *_RESPONSE** → GrpcHandler (возобновление coroutine);
-4. **TX Control** → TxCoordinator (управление транзакцией);
-5. **TX Execute** → TxCoordinator (маршрутизация через координатор);
-6. **Default (GET/SET)** → Router (стандартная маршрутизация).
+1. **TX_PREPARE_RESPONSE** → TxCoordinator (2PC voting);
+2. **TX_FINALIZE_*_RESPONSE** → TxCoordinator (2PC finalization);
+3. **Any *_RESPONSE** → GrpcHandler (coroutine resumption);
+4. **TX Control** → TxCoordinator (transaction management);
+5. **TX Execute** → TxCoordinator (routing through the coordinator);
+6. **Default (GET/SET)** → Router (standard routing).
 
-Responses проверяются **раньше** requests — ожидающие RPC должны быть возобновлены как можно быстрее.
+Responses are checked **before** requests — waiting RPCs should be resumed as quickly as possible.
 
-## Публичный API
+## Public API
 
 ```cpp
 class CoreDispatcher {
@@ -54,21 +54,21 @@ public:
                    TxCoordinator& tx_coordinator);
 
     void Dispatch(Task task);
-    // Маршрутизирует задачу к нужному обработчику по типу.
+    // Routes the task to the appropriate handler by type.
 };
 ```
 
-## Связи с другими модулями
+## Relationships with other modules
 
-| Модуль | Взаимодействие |
+| Module | Interaction |
 |--------|---------------|
-| [Core-Worker](Core-Worker) | `task_processor` на Core 0 = `dispatcher.Dispatch` |
-| [Router](Router) | Получает non-tx request задачи |
-| [Handlers-GrpcHandler](Handlers-GrpcHandler) | Получает response задачи для возобновления coroutine |
-| [Transaction-TxCoordinator](Transaction-TxCoordinator) | Получает TX control, execute, prepare/finalize responses |
+| [Core-Worker](Core-Worker) | `task_processor` on Core 0 = `dispatcher.Dispatch` |
+| [Router](Router) | Receives non-tx request tasks |
+| [Handlers-GrpcHandler](Handlers-GrpcHandler) | Receives response tasks to resume coroutines |
+| [Transaction-TxCoordinator](Transaction-TxCoordinator) | Receives TX control, execute, prepare/finalize responses |
 
-## См. также
+## See also
 
-- [Architecture-Overview](Architecture-Overview) — роль CoreDispatcher в общей архитектуре
-- [Request-Flow](Request-Flow) — путь задачи через CoreDispatcher
-- [Transaction-Flow](Transaction-Flow) — TX-задачи через CoreDispatcher
+- [Architecture-Overview](Architecture-Overview) — the role of CoreDispatcher in the overall architecture
+- [Request-Flow](Request-Flow) — the task path through CoreDispatcher
+- [Transaction-Flow](Transaction-Flow) — TX tasks through CoreDispatcher

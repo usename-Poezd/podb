@@ -1,47 +1,47 @@
-# Core-SlabAllocator — Аллокатор корреляционных слотов
+# Core-SlabAllocator — Correlation slot allocator
 
-## Что это
+## What it is
 
-`SlabAllocator` (`src/core/slab_allocator.h`) — generation-based аллокатор слотов для request ID. Обеспечивает быструю и безопасную выдачу/переиспользование идентификаторов, предотвращая ABA-проблемы.
+`SlabAllocator` (`src/core/slab_allocator.h`) is a generation-based slot allocator for request IDs. It provides fast and safe allocation/reuse of identifiers, preventing ABA problems.
 
-## Зачем нужно
+## Why it is needed
 
-Каждый входящий gRPC-запрос получает `request_id`, который живёт в системе до момента прихода ответа. Когда ответ обработан, слот освобождается и может быть переиспользован для нового запроса.
+Each incoming gRPC request receives a `request_id` that lives in the system until the response arrives. Once the response is processed, the slot is freed and can be reused for a new request.
 
-### Проблема ABA
+### The ABA problem
 
-Без generation-механизма возможна ситуация:
+Without a generation mechanism, the following situation is possible:
 
-1. Запрос A получает `request_id = 42`;
-2. Ответ на A приходит, слот 42 освобождается;
-3. Запрос B получает тот же `request_id = 42`;
-4. Запоздалый дубликат ответа A приходит с `request_id = 42`;
-5. **Дубликат ошибочно обрабатывается как ответ на B** — ABA-проблема.
+1. Request A receives `request_id = 42`;
+2. The response to A arrives, slot 42 is freed;
+3. Request B receives the same `request_id = 42`;
+4. A delayed duplicate of response A arrives with `request_id = 42`;
+5. **The duplicate is incorrectly processed as the response to B** — the ABA problem.
 
-### Решение: generation counter
+### Solution: generation counter
 
-`SlabAllocator` кодирует `request_id` как:
+`SlabAllocator` encodes `request_id` as:
 
 ```
 request_id = (generation << 32) | index
 ```
 
-При каждом освобождении слота `generation` инкрементируется. Запоздалый ответ с устаревшей generation будет молча проигнорирован.
+Each time a slot is freed, `generation` is incremented. A delayed response with a stale generation will be silently ignored.
 
-## Как работает
+## How it works
 
-### Структура слота
+### Slot structure
 
 ```cpp
 struct alignas(8) Slot {
-    uint32_t next_free_index;  // Следующий свободный слот в free-list
-    uint32_t generation;       // Счётчик поколений (инкрементируется при каждом free)
+    uint32_t next_free_index;  // Next free slot in the free-list
+    uint32_t generation;       // Generation counter (incremented on each free)
 };
 ```
 
 ### Free-list
 
-Слоты организованы в intrusive linked list:
+Slots are organized as an intrusive linked list:
 
 ```mermaid
 graph LR
@@ -52,69 +52,69 @@ graph LR
     DOTS --> SN["Slot 65535<br/>gen=0<br/>next=∅"]
 ```
 
-### Жизненный цикл
+### Lifecycle
 
 ```
 1. Allocate()
-   - Берём слот с головы free-list
-   - Возвращаем request_id = (slots_[head].generation << 32) | head
-   - Сдвигаем head на next_free_index
+   - Take a slot from the head of the free-list
+   - Return request_id = (slots_[head].generation << 32) | head
+   - Move head to next_free_index
 
 2. GetAndFree(request_id)
-   - Извлекаем index = request_id & 0xFFFFFFFF
-   - Извлекаем generation = request_id >> 32
-   - Проверяем: generation == slots_[index].generation?
-     - Да → инкрементируем generation, возвращаем слот в free-list
-     - Нет → stale ID, молча игнорируем (ABA-защита)
+   - Extract index = request_id & 0xFFFFFFFF
+   - Extract generation = request_id >> 32
+   - Check: generation == slots_[index].generation?
+     - Yes → increment generation, return the slot to the free-list
+     - No → stale ID, silently ignore (ABA protection)
 ```
 
-### Пример ABA-защиты
+### ABA protection example
 
 ```
-Шаг 1: Allocate() → request_id = 0x00000001_00000042 (gen=1, idx=66)
-Шаг 2: GetAndFree(0x00000001_00000042) → gen совпадает, слот освобождён, gen → 2
-Шаг 3: Allocate() → request_id = 0x00000002_00000042 (gen=2, idx=66)
-Шаг 4: Запоздалый GetAndFree(0x00000001_00000042) → gen=1 ≠ slots_[66].gen=2 → IGNORED
+Step 1: Allocate() → request_id = 0x00000001_00000042 (gen=1, idx=66)
+Step 2: GetAndFree(0x00000001_00000042) → gen matches, slot freed, gen → 2
+Step 3: Allocate() → request_id = 0x00000002_00000042 (gen=2, idx=66)
+Step 4: Delayed GetAndFree(0x00000001_00000042) → gen=1 ≠ slots_[66].gen=2 → IGNORED
 ```
 
-## Публичный API
+## Public API
 
 ```cpp
 class SlabAllocator {
 public:
     explicit SlabAllocator(size_t capacity = 65536);
-    // Создаёт аллокатор с capacity слотов (по умолчанию 65536).
-    // Инициализирует free-list: каждый слот указывает на следующий.
+    // Creates an allocator with capacity slots (65536 by default).
+    // Initializes the free-list: each slot points to the next.
 
     uint64_t Allocate();
-    // Выделяет слот, возвращает request_id = (generation << 32) | index.
-    // Throws std::runtime_error если все слоты заняты.
+    // Allocates a slot, returns request_id = (generation << 32) | index.
+    // Throws std::runtime_error if all slots are occupied.
 
     void GetAndFree(uint64_t request_id);
-    // Освобождает слот, если generation совпадает.
-    // Если generation не совпадает (stale ID) — молча игнорирует.
-    // Инкрементирует generation при освобождении.
+    // Frees the slot if generation matches.
+    // If generation does not match (stale ID), silently ignores it.
+    // Increments generation when freeing.
 };
 ```
 
-### Константы
+### Constants
 
-| Константа | Значение | Описание |
+| Constant | Value | Description |
 |-----------|----------|----------|
-| Capacity по умолчанию | 65536 | Макс. одновременных pending requests |
-| Generation | 32 бита | Обнуляется после 2³² переиспользований одного слота |
-| Index | 32 бита | 0—65535 |
-| `alignas(8)` на Slot | 8 байт | Выравнивание для потенциальных атомарных операций |
+| Default capacity | 65536 | Max. concurrent pending requests |
+| Generation | 32 bits | Wraps to zero after 2³² reuses of a single slot |
+| Index | 32 bits | 0—65535 |
+| `alignas(8)` on Slot | 8 bytes | Alignment for potential atomic operations |
 
-## Связи с другими модулями
+## Relationships with other modules
 
-| Модуль | Как использует |
+| Module | How it uses it |
 |--------|---------------|
-| [Async-RequestTracker](Async-RequestTracker) | Владеет `SlabAllocator` для выдачи/освобождения `request_id` |
-| [Handlers-GrpcHandler](Handlers-GrpcHandler) | Через `RequestTracker` получает `request_id` для каждого RPC |
+| [Async-RequestTracker](Async-RequestTracker) | Owns `SlabAllocator` for allocating/freeing `request_id` |
+| [Handlers-GrpcHandler](Handlers-GrpcHandler) | Obtains a `request_id` for each RPC through `RequestTracker` |
 
-## См. также
+## See also
 
-- [Async-RequestTracker](Async-RequestTracker) — основной потребитель `SlabAllocator`
-- [Handlers-GrpcHandler](Handlers-GrpcHandler) — жизненный цикл `request_id` в контексте RPC
-- [Request-Flow](Request-Flow) — полный путь request_id через систему
+- [Async-RequestTracker](Async-RequestTracker) — the main consumer of `SlabAllocator`
+- [Handlers-GrpcHandler](Handlers-GrpcHandler) — the `request_id` lifecycle in the RPC context
+- [Request-Flow](Request-Flow) — the full path of request_id through the system
